@@ -131,6 +131,8 @@ pub struct Settings {
     pub translate_to: String,
     /// The server the person agreed to send page text to.
     pub translate_consent: String,
+    /// Look for a newer version now and then, and say so when there is one.
+    pub check_updates: bool,
     /// The welcome has been seen (or skipped).
     pub onboarded: bool,
     /// The version last run, to say what is new after an update.
@@ -154,6 +156,7 @@ impl Default for Settings {
             translate_url: String::new(),
             translate_to: String::new(),
             translate_consent: String::new(),
+            check_updates: true,
             onboarded: false,
             last_version: String::new(),
         }
@@ -292,6 +295,7 @@ mod tests {
             translate_to: "pt".into(),
             translate_consent: String::new(),
             onboarded: true,
+            check_updates: false,
             last_version: "0.0.5".into(),
         };
         let back: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();

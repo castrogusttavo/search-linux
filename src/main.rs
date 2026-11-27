@@ -13,6 +13,7 @@ mod space;
 mod shield;
 mod store;
 mod translate;
+mod update;
 mod vault;
 mod web;
 mod whatsnew;
@@ -65,6 +66,7 @@ fn launch(app: &adw::Application) -> Rc<browser::Browser> {
     BROWSER.with(|b| *b.borrow_mut() = Some(browser.clone()));
     browser.present();
     browser.watch_for_sleep();
+    browser.watch_for_updates();
 
     // Dev hooks: open pages, and render the window to a PNG and quit.
     let urls: Vec<String> = std::env::var("SEARCH_URLS")

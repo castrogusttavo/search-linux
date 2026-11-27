@@ -190,6 +190,7 @@ jobs:
     if: ${{ always() && needs.native.result != 'cancelled' && (github.ref_type == 'tag') && (github.event_name == 'push' || inputs.publish) }}
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -201,6 +202,28 @@ jobs:
           find . -mindepth 2 -type f && { echo "::error::a package artifact kept a folder structure"; exit 1; }
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
+      - name: Sign for the in-app updater and write latest.json
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          VER: ${{ needs.meta.outputs.version }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          [ -n "$MINISIGN_SECRET_KEY" ] || { echo "::error::the MINISIGN_SECRET_KEY secret is not set"; exit 1; }
+          curl -fsSL --retry 3 -o /tmp/minisign.tgz https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-linux.tar.gz
+          echo "9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957e73  /tmp/minisign.tgz" | sha256sum -c -
+          tar -xzf /tmp/minisign.tgz -C /tmp minisign-linux/x86_64/minisign
+          MS=/tmp/minisign-linux/x86_64/minisign
+          (umask 077; printf '%s\n' "$MINISIGN_SECRET_KEY" > /tmp/minisign.key)
+          cd artifacts
+          # Only the files the program installs by itself are signed; the trusted comment ties
+          # each signature to this version and this file name.
+          for f in Search-*.AppImage search-linux-*-linux.tar.gz; do
+            [ -f "$f" ] || continue
+            "$MS" -S -s /tmp/minisign.key -m "$f" -x "$f.minisig" -t "search-linux $VER $f" </dev/null
+            "$MS" -V -p ../src/update_key.pub -m "$f" -x "$f.minisig" >/dev/null   # the key in the secret must be the one built into the app
+          done
+          shred -u /tmp/minisign.key
+          python3 ../packaging/make-latest.py
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ github.token }}

@@ -1,6 +1,6 @@
 # Maintainer: castrogusttavo
 pkgname=search-linux
-pkgver=0.0.7
+pkgver=0.0.8
 pkgrel=1
 pkgdesc="A small, fast, quiet web browser (after Search for the Mac): Rust, GTK 4, WebKitGTK"
 arch=('x86_64' 'aarch64')

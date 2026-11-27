@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.0.8
+
+Search now tells you when there is a newer version, and can install it.
+
+**Added**
+- **Updates inside the app:** a few seconds after start, and every few hours, Search
+  looks for a newer release. When there is one, a note appears with **Update**; it
+  downloads, checks the signature, replaces itself and offers **Restart** (your tabs
+  come back). Nothing is installed without a click.
+- Every file the app installs by itself is signed (minisign). The public key is built
+  into the program, and the signature names the version and the file, so an old or
+  forged file is refused.
+- AppImage and the user install (`~/.local/bin/search`) update themselves. A system
+  package (.deb, .rpm, Arch) is never touched: the note gives the command to run.
+- Settings → About: **Check now**, and a switch to turn the automatic check off.
+
 ## 0.0.7
 
 A sidebar that moves like a browser's, and packages for the Linux you use.

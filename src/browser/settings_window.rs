@@ -194,7 +194,7 @@ impl Browser {
         stack.add_named(&self.page_passwords(), Some("passwords"));
         stack.add_named(&self.page_privacy(), Some("privacy"));
         stack.add_named(&page_keyboard(), Some("keyboard"));
-        stack.add_named(&page_about(), Some("about"));
+        stack.add_named(&self.page_about(), Some("about"));
 
         let rail = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::Single).build();
         rail.add_css_class("settings-rail");
@@ -684,18 +684,29 @@ fn page_keyboard() -> gtk::ScrolledWindow {
     page("Keyboard", vec![w(group(rows))])
 }
 
-fn page_about() -> gtk::ScrolledWindow {
-    page(
-        "About",
-        vec![
-            w(group(vec![
-                row("Search for Linux", &format!("Version {}", env!("CARGO_PKG_VERSION")), None),
-                row("Made after Search for the Mac", "By Office Commun. Their design and block list, under the MIT license.", None),
-                row("Built with", "Rust, GTK 4, libadwaita and WebKitGTK.", None),
-            ])),
-            w(note("github.com/castrogusttavo/search-linux")),
-        ],
-    )
+impl Browser {
+    fn page_about(self: &Rc<Self>) -> gtk::ScrolledWindow {
+        let this = Rc::downgrade(self);
+        let check = button("Check now", move || {
+            if let Some(b) = this.upgrade() {
+                b.updates_button_clicked();
+            }
+        });
+        let auto = switch(settings::get().check_updates, |on| settings::update(|s| s.check_updates = on));
+        page(
+            "About",
+            vec![
+                w(group(vec![
+                    row("Search for Linux", &format!("Version {}", env!("CARGO_PKG_VERSION")), None),
+                    row("Updates", &updates::status_line(), Some(&check)),
+                    row("Check for updates by itself", "A few seconds after start and every few hours. Nothing is installed until you say so.", Some(&auto)),
+                    row("Made after Search for the Mac", "By Office Commun. Their design and block list, under the MIT license.", None),
+                    row("Built with", "Rust, GTK 4, libadwaita and WebKitGTK.", None),
+                ])),
+                w(note("github.com/castrogusttavo/search-linux")),
+            ],
+        )
+    }
 }
 
 fn swatch_flow() -> gtk::FlowBox {

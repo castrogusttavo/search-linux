@@ -35,6 +35,7 @@ mod pairs;
 mod layout;
 mod passwords;
 mod settings_window;
+mod updates;
 mod welcome;
 pub use settings_window::apply_look;
 use find::FindBar;
@@ -703,6 +704,7 @@ impl Browser {
                     this.entry.set_text(&arg);
                     this.entry.set_position(-1);
                 }
+                "update" => this.dev_update(),
                 "find" => {
                     if let Some(v) = this.current_view() {
                         this.find.open(&v);
