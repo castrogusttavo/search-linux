@@ -1,7 +1,8 @@
-// Sign-ins: notices a form being sent with a password in it, and a password
-// field being used, and tells the browser, which decides what to do. It never
-// fills anything on its own: filling happens only when the browser calls
-// window.__searchFill after a person has chosen an account.
+// Sign-ins: notices a form being sent with a password in it, a login form on
+// the page, and a password field being used, and tells the browser, which
+// decides what to do. It never fills anything itself: filling happens only
+// when the browser calls window.__searchFill, for an account a person picked
+// or the one account a site has.
 // Runs in its own world, so the page can neither see it nor answer for it.
 (() => {
   if (window.__searchVault) return;
@@ -47,17 +48,32 @@
     }, 200);
   }, true);
 
+  // A login form on the page, once it is there (it may be drawn late):
+  // the browser may fill it, if it has just one account for this site.
+  let announced = false, pending = 0;
+  const announce = () => {
+    clearTimeout(pending);
+    pending = setTimeout(() => {
+      const has = passwords().length > 0;
+      if (has && !announced) { announced = true; post({ type: 'form' }); }
+      else if (!has) { announced = false; }
+    }, 300);
+  };
+  new MutationObserver(announce).observe(document.documentElement, { childList: true, subtree: true });
+  announce();
+
   const set = (el, value) => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, value);
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
   };
-  window.__searchFill = (username, password) => {
+  // With `onlyEmpty`, nothing a person has typed is ever written over.
+  window.__searchFill = (username, password, onlyEmpty) => {
     const active = document.activeElement;
     const pw = active instanceof HTMLInputElement && active.type === 'password' ? active : passwords()[0];
-    if (!pw) return false;
+    if (!pw || (onlyEmpty && pw.value)) return false;
     const user = usernameFor(pw);
-    if (user && username) set(user, username);
+    if (user && username && !(onlyEmpty && user.value)) set(user, username);
     set(pw, password);
     return true;
   };

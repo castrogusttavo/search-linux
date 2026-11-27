@@ -1,6 +1,7 @@
 //! Passwords: the vault's part of the browser. Saving a sign-in once a form
-//! has been sent, offering the accounts for a site when its password field is
-//! used (never filling on its own), and a panel to see, copy and delete them.
+//! has been sent, filling a login by itself when the site has exactly one
+//! account saved (with several, offering them when a password field is used),
+//! and a panel to see, copy and delete them.
 //!
 //! The vault itself, and all of its cryptography, is `crate::vault`. What is
 //! here is only when it is opened, what is asked of the person, and what is
@@ -74,6 +75,7 @@ impl Browser {
         };
         match msg.kind.as_str() {
             "submit" if !private => self.offer_to_save(&url, &msg.username, password),
+            "form" => self.autofill(&url),
             "focus" => self.offer_fill(&url),
             "blur" => self.hide_fill(),
             _ => {}
@@ -116,6 +118,53 @@ impl Browser {
             Change::Updated => "Password updated",
             Change::Unchanged => "Already saved",
         });
+    }
+
+    // ---- filling what is kept ------------------------------------------------
+
+    /// A login form is on the page: if the vault is open and this site has
+    /// exactly one account, fill it. Several accounts are never guessed
+    /// between; they are offered when a field is used. Whatever a person has
+    /// already typed stays.
+    pub(super) fn autofill(self: &Rc<Self>, url: &str) {
+        if !settings::get().autofill || !vault::fillable(url) {
+            return;
+        }
+        let Some(host) = vault::host_key(url) else { return };
+        let only = match self.vault.borrow().as_ref() {
+            Some(v) => {
+                let mine = v.for_host(&host);
+                if mine.len() != 1 {
+                    return;
+                }
+                mine[0].username.clone()
+            }
+            None => return,
+        };
+        self.fill_account(&host, &only, true);
+    }
+
+    /// The page in front, right after the vault was opened.
+    fn autofill_current(self: &Rc<Self>) {
+        let url = self.current_url();
+        self.autofill(&url);
+    }
+
+    /// Writes an account into the page in front. `only_empty` leaves anything
+    /// already there alone.
+    fn fill_account(&self, host: &str, username: &str, only_empty: bool) {
+        let password = self
+            .vault
+            .borrow()
+            .as_ref()
+            .and_then(|v| v.for_host(host).into_iter().find(|e| e.username == username).map(|e| Zeroizing::new(e.password.clone())));
+        let (Some(password), Some(view)) = (password, self.current_view()) else { return };
+        let (Ok(user), Ok(pass)) = (serde_json::to_string(username), serde_json::to_string(&*password)) else {
+            return;
+        };
+        let script = Zeroizing::new(format!("window.__searchFill({user}, {pass}, {only_empty})"));
+        view.evaluate_javascript(&script, Some(VAULT_WORLD), None, gio::Cancellable::NONE, |_| {});
+        self.vault_used.set(Instant::now());
     }
 
     // ---- offering what is kept ----------------------------------------------
@@ -167,21 +216,16 @@ impl Browser {
         self.hide_fill();
         if key == UNLOCK_KEY {
             let url = self.current_url();
-            self.with_vault(Box::new(move |b| b.offer_fill(&url)));
+            self.with_vault(Box::new(move |b| {
+                b.autofill(&url);
+                b.offer_fill(&url);
+            }));
             return;
         }
         let url = self.current_url();
         let Some(host) = vault::host_key(&url).filter(|_| vault::fillable(&url)) else { return };
-        let password = self
-            .vault
-            .borrow()
-            .as_ref()
-            .and_then(|v| v.for_host(&host).into_iter().find(|e| e.username == key).map(|e| Zeroizing::new(e.password.clone())));
-        let (Some(password), Some(view)) = (password, self.current_view()) else { return };
-        let (Ok(user), Ok(pass)) = (serde_json::to_string(key), serde_json::to_string(&*password)) else { return };
-        let script = Zeroizing::new(format!("window.__searchFill({user}, {pass})"));
-        view.evaluate_javascript(&script, Some(VAULT_WORLD), None, gio::Cancellable::NONE, |_| {});
-        self.vault_used.set(Instant::now());
+        // A person picked it: it goes in, over whatever is there.
+        self.fill_account(&host, key, false);
     }
 
     // ---- the panel ---------------------------------------------------------
@@ -316,6 +360,8 @@ impl Browser {
                 Ok(Ok(v)) => {
                     *this.vault.borrow_mut() = Some(v);
                     this.vault_used.set(Instant::now());
+                    // The page in front may be waiting for exactly this.
+                    this.autofill_current();
                     then(&this);
                 }
                 Ok(Err(Error::WrongPasswordOrTampered)) => {

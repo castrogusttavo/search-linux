@@ -10,8 +10,10 @@ Passwords, and what a browser needs to be the one you open links in.
   (64 MiB, three passes) into the key; XChaCha20-Poly1305 seals the sign-ins
   with a fresh nonce at every save, and the file's header is authenticated, so
   changing a cost parameter to make guessing cheaper fails like a wrong password.
-  A form sent with a password in it offers to save it; a password field in use
-  offers the accounts for that site, and nothing is ever filled on its own;
+  A form sent with a password in it offers to save it. When the vault is open
+  and a site has exactly one account saved, its login is filled by itself (with
+  several, they are offered when a password field is used and never guessed
+  between; anything already typed is left alone; Settings can turn this off).
   `Ctrl+Alt+L` lists them (Enter copies, and the clipboard is cleared after 30
   seconds; Delete removes). Only secure pages (and this machine's own) are
   offered or saved from, and a sign-in is only ever offered to the exact host it

@@ -51,6 +51,9 @@ pub struct Settings {
     pub shield_paused: Vec<String>,
     /// Sites whose tabs never sleep.
     pub awake: Vec<String>,
+    /// Fill a login by itself when the vault is open and the site has one
+    /// account saved. With several, they are offered, never guessed.
+    pub autofill: bool,
 }
 
 impl Default for Settings {
@@ -61,6 +64,7 @@ impl Default for Settings {
             shield: true,
             shield_paused: Vec::new(),
             awake: Vec::new(),
+            autofill: true,
         }
     }
 }
@@ -136,6 +140,13 @@ mod tests {
     }
 
     #[test]
+    fn autofill_is_on_unless_turned_off() {
+        assert!(Settings::default().autofill);
+        let old: Settings = serde_json::from_str(r#"{"shield":true}"#).unwrap();
+        assert!(old.autofill, "a file from before the setting gets the default");
+    }
+
+    #[test]
     fn an_old_file_without_the_lists_still_loads() {
         let s: Settings = serde_json::from_str(r#"{"shield":false}"#).unwrap();
         assert!(!s.shield && s.shield_paused.is_empty() && s.awake.is_empty());
@@ -149,6 +160,7 @@ mod tests {
             shield: false,
             shield_paused: vec!["a.com".into()],
             awake: vec!["b.com".into()],
+            autofill: false,
         };
         let back: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
         assert_eq!(s, back);

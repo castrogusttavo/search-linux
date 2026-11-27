@@ -75,7 +75,14 @@ pub fn show(parent: &adw::ApplicationWindow, on_shield: impl Fn(bool) + 'static)
     change.connect_activated(move |_| {
         let _ = gtk::prelude::WidgetExt::activate_action(&window, "win.vault-change", None);
     });
+    let autofill = adw::SwitchRow::builder()
+        .title("Fill sign-ins automatically")
+        .subtitle("When the passwords are unlocked and a site has one account saved. With more, you choose.")
+        .active(current.autofill)
+        .build();
+    autofill.connect_active_notify(|row| settings::update(|s| s.autofill = row.is_active()));
     let passwords = adw::PreferencesGroup::builder().title("Passwords").build();
+    passwords.add(&autofill);
     passwords.add(&lock);
     passwords.add(&change);
 
