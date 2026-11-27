@@ -1,0 +1,204 @@
+name: Release
+
+# Packages for Linux, built from a tag (v0.0.7…) and attached to its GitHub
+# Release: .deb, .rpm, an Arch package, an AppImage and a tarball, with checksums.
+# Run by hand (Actions › Release › Run workflow) to build them without publishing.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Upload the packages to the GitHub Release of this tag (needs the run to be on a tag)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  meta:
+    name: Check the version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$VER" ]; then
+            echo "::error::tag $GITHUB_REF_NAME doesn't match the version in Cargo.toml ($VER)"; exit 1
+          fi
+          grep -q "^## $VER" CHANGELOG.md || { echo "::error::CHANGELOG.md has no section for $VER"; exit 1; }
+          grep -q "release version=\"$VER\"" packaging/app.searchlinux.Search.metainfo.xml || { echo "::error::the AppStream metainfo has no release for $VER"; exit 1; }
+          grep -q "^pkgver=$VER$" packaging/arch/PKGBUILD || { echo "::error::packaging/arch/PKGBUILD pkgver is not $VER"; exit 1; }
+
+  native:
+    name: deb, rpm and tarball (${{ matrix.arch }})
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.arch == 'aarch64' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev pkg-config dpkg-dev rpm desktop-file-utils appstream
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.arch }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb,cargo-generate-rpm
+      - name: Check the files that are installed
+        run: |
+          desktop-file-validate packaging/app.searchlinux.Search.desktop
+          appstreamcli validate --no-net packaging/app.searchlinux.Search.metainfo.xml
+      - name: Build
+        run: cargo build --release --locked
+      - name: .deb
+        run: |
+          cargo deb --no-build --no-strip
+          mkdir -p dist && cp target/debian/*.deb dist/
+      - name: .rpm
+        run: |
+          cargo generate-rpm
+          cp target/generate-rpm/*.rpm dist/
+      - name: Tarball
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          d="search-linux-$VER-$ARCH-linux"
+          mkdir -p "$d/bin" "$d/share/applications" "$d/share/icons/hicolor/scalable/apps" "$d/share/metainfo"
+          install -m755 target/release/search "$d/bin/search"
+          install -m644 packaging/app.searchlinux.Search.desktop "$d/share/applications/"
+          install -m644 packaging/app.searchlinux.Search.svg "$d/share/icons/hicolor/scalable/apps/"
+          install -m644 packaging/app.searchlinux.Search.metainfo.xml "$d/share/metainfo/"
+          install -m755 packaging/tarball-install.sh "$d/install.sh"
+          install -m644 LICENSE README.md CHANGELOG.md "$d/"
+          tar -czf "dist/$d.tar.gz" "$d"
+      - name: Does it start? (the package's own binary, headless)
+        run: |
+          sudo apt-get install -y cage dbus
+          # Ubuntu 24.04 stops unprivileged user namespaces, which WebKit's sandbox (bwrap) needs.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          export XDG_RUNTIME_DIR="$(mktemp -d)"; chmod 700 "$XDG_RUNTIME_DIR"
+          mkdir -p /tmp/smoke
+          WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman SEARCH_DATA=/tmp/smoke \
+            SEARCH_URLS=about:blank SEARCH_SHOT=/tmp/smoke/shot.png SEARCH_SHOT_DELAY=4 \
+            timeout 40 dbus-run-session -- cage -- target/release/search > /tmp/smoke/log 2>&1 || true
+          test -s /tmp/smoke/shot.png || { cat /tmp/smoke/log; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.arch }}
+          path: dist/*
+
+  arch:
+    name: Arch package
+    needs: meta
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:base-devel
+    steps:
+      - name: Dependencies
+        run: |
+          pacman -Syu --noconfirm --needed git rust gtk4 libadwaita webkitgtk-6.0 desktop-file-utils
+      - uses: actions/checkout@v4
+      - name: Build the package from this checkout
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+        run: |
+          useradd -m builder
+          mkdir -p /build && cp packaging/arch/PKGBUILD /build/
+          git config --global --add safe.directory "$PWD"
+          git archive --prefix="search-linux-$VER/" -o "/build/search-linux-$VER.tar.gz" HEAD
+          # The tarball just made stands in for the tag's, so this builds what was checked out.
+          sed -i "s|^source=.*|source=(\"search-linux-$VER.tar.gz\")|" /build/PKGBUILD
+          chown -R builder /build
+          cd /build && su builder -c "makepkg --noconfirm --skippgpcheck"
+          mkdir -p "$GITHUB_WORKSPACE/dist" && cp /build/*.pkg.tar.zst "$GITHUB_WORKSPACE/dist/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-arch
+          path: dist/*
+
+  appimage:
+    name: AppImage
+    needs: meta
+    runs-on: ubuntu-24.04
+    # WebKitGTK inside an AppImage is the delicate package: a failure here
+    # must not hold back the others.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev pkg-config \
+            bubblewrap xdg-dbus-proxy glib-networking \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-libav libgstreamer1.0-dev \
+            librsvg2-common libfuse2t64 file patchelf desktop-file-utils
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-appimage
+      - run: cargo build --release --locked
+      - name: Build the AppImage
+        run: packaging/appimage/build.sh
+      - name: Does it start? (the AppImage itself, headless, on a page)
+        run: |
+          sudo apt-get install -y cage dbus
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          export XDG_RUNTIME_DIR="$(mktemp -d)"; chmod 700 "$XDG_RUNTIME_DIR"
+          mkdir -p /tmp/smoke
+          WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman SEARCH_DATA=/tmp/smoke \
+            SEARCH_URLS=https://example.com SEARCH_SHOT=/tmp/smoke/shot.png SEARCH_SHOT_DELAY=12 \
+            APPIMAGE_EXTRACT_AND_RUN=1 timeout 60 dbus-run-session -- cage -- dist/Search-*.AppImage > /tmp/smoke/log 2>&1 || true
+          tail -30 /tmp/smoke/log
+          test -s /tmp/smoke/shot.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-appimage
+          path: |
+            dist/*.AppImage
+            /tmp/smoke/shot.png
+
+  publish:
+    name: Publish
+    needs: [meta, native, arch, appimage]
+    if: ${{ always() && needs.native.result != 'cancelled' && (github.ref_type == 'tag') && (github.event_name == 'push' || inputs.publish) }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: packages-*
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd artifacts
+          rm -f shot.png
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Search for Linux ${TAG#v}" --generate-notes
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" artifacts/* --clobber

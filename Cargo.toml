@@ -1,6 +1,6 @@
 [package]
 name = "search"
-version = "0.0.6"
+version = "0.0.7"
 edition = "2024"
 license = "MIT"
 description = "A small, fast, quiet web browser for Linux, after Search for the Mac"
@@ -29,3 +29,42 @@ strip = true
 
 [dev-dependencies]
 regex = "1.13.2"
+
+# ---- packages ---------------------------------------------------------------
+
+[package.metadata.deb]
+name = "search-linux"
+maintainer = "castrogusttavo <castrogusttavo@users.noreply.github.com>"
+copyright = "2026, castrogusttavo; Office Commun"
+license-file = ["LICENSE", "0"]
+extended-description = "A small, fast, quiet web browser after Search for the Mac. Rust, GTK 4, libadwaita and WebKitGTK."
+section = "web"
+priority = "optional"
+depends = "$auto"
+assets = [
+  ["target/release/search", "usr/bin/search", "755"],
+  ["packaging/app.searchlinux.Search.desktop", "usr/share/applications/app.searchlinux.Search.desktop", "644"],
+  ["packaging/app.searchlinux.Search.svg", "usr/share/icons/hicolor/scalable/apps/app.searchlinux.Search.svg", "644"],
+  ["packaging/app.searchlinux.Search.metainfo.xml", "usr/share/metainfo/app.searchlinux.Search.metainfo.xml", "644"],
+  ["README.md", "usr/share/doc/search-linux/README.md", "644"],
+  ["CHANGELOG.md", "usr/share/doc/search-linux/CHANGELOG.md", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "search-linux"
+summary = "A small, fast, quiet web browser"
+license = "MIT"
+url = "https://github.com/castrogusttavo/search-linux"
+assets = [
+  { source = "target/release/search", dest = "/usr/bin/search", mode = "755" },
+  { source = "packaging/app.searchlinux.Search.desktop", dest = "/usr/share/applications/app.searchlinux.Search.desktop", mode = "644" },
+  { source = "packaging/app.searchlinux.Search.svg", dest = "/usr/share/icons/hicolor/scalable/apps/app.searchlinux.Search.svg", mode = "644" },
+  { source = "packaging/app.searchlinux.Search.metainfo.xml", dest = "/usr/share/metainfo/app.searchlinux.Search.metainfo.xml", mode = "644" },
+  { source = "LICENSE", dest = "/usr/share/licenses/search-linux/LICENSE", mode = "644", doc = true },
+  { source = "README.md", dest = "/usr/share/doc/search-linux/README.md", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.requires]
+gtk4 = ">= 4.12"
+libadwaita = ">= 1.5"
+"webkitgtk6.0" = "*"

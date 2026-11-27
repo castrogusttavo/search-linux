@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>app.searchlinux.Search</id>
+  <name>Search</name>
+  <summary>A small, fast, quiet web browser</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>
+      A browser with nothing in the way: tabs down the left or across the top, one field,
+      and the page. Unused tabs go to sleep and give their memory back, ads and trackers are
+      stopped before the page loads, and there is no account and no telemetry.
+    </p>
+    <p>
+      Spaces, split view you can drag, reading mode, an encrypted password vault, hiding things
+      on a site for good, and bringing bookmarks and history over from another browser.
+      Modelled on Search for the Mac, by Office Commun.
+    </p>
+  </description>
+  <developer id="io.github.castrogusttavo">
+    <name>castrogusttavo</name>
+  </developer>
+  <launchable type="desktop-id">app.searchlinux.Search.desktop</launchable>
+  <url type="homepage">https://github.com/castrogusttavo/search-linux</url>
+  <url type="bugtracker">https://github.com/castrogusttavo/search-linux/issues</url>
+  <provides>
+    <binary>search</binary>
+  </provides>
+  <categories>
+    <category>Network</category>
+    <category>WebBrowser</category>
+  </categories>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.0.7" date="2026-11-28"/>
+    <release version="0.0.6" date="2026-11-27"/>
+    <release version="0.0.5" date="2026-11-27"/>
+  </releases>
+</component>

@@ -1,0 +1,42 @@
+# Maintainer: castrogusttavo
+pkgname=search-linux
+pkgver=0.0.7
+pkgrel=1
+pkgdesc="A small, fast, quiet web browser (after Search for the Mac): Rust, GTK 4, WebKitGTK"
+arch=('x86_64' 'aarch64')
+url="https://github.com/castrogusttavo/search-linux"
+license=('MIT')
+depends=('gtk4' 'libadwaita' 'webkitgtk-6.0' 'glibc' 'gcc-libs')
+makedepends=('cargo')
+# A release builds from the tag's tarball; the CI builds from the checkout it
+# has, by putting a tarball of it here under this name.
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo test --frozen --release
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/release/search "$pkgdir/usr/bin/search"
+  install -Dm644 packaging/app.searchlinux.Search.desktop "$pkgdir/usr/share/applications/app.searchlinux.Search.desktop"
+  install -Dm644 packaging/app.searchlinux.Search.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/app.searchlinux.Search.svg"
+  install -Dm644 packaging/app.searchlinux.Search.metainfo.xml "$pkgdir/usr/share/metainfo/app.searchlinux.Search.metainfo.xml"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

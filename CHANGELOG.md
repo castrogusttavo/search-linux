@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.0.7
+
+A sidebar that moves like a browser's, and packages for the Linux you use.
+
+**Added**
+- **Packages on every release:** `.deb` (Ubuntu 24.04+, Debian 13), `.rpm`
+  (Fedora), an Arch package, an AppImage and a tarball, for x86_64 and, for the
+  first four, aarch64, with `SHA256SUMS`. Built and started once by CI before
+  they are attached.
+- AppStream metadata, so software centers can describe it.
+
+**Better**
+- The column folds away and comes back with a smooth slide (the page makes room
+  as it goes), the floating column fades in and out, and hovers ease instead of
+  snapping.
+- The window's three lights are round with their colour, with their symbols
+  showing when the pointer is over them.
+- A pair in the column is a segmented line: the page with the keyboard is a card.
+- A press on a tab switches to it at once, and the page has the keyboard, as in
+  Zen and Helium.
+
+**Fixed**
+- The close button of a tab in a pair couldn't be clicked.
+
 ## 0.0.6
 
 Split view you can drag, and a column that comes out when you reach for it.
