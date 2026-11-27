@@ -1,0 +1,1629 @@
+//! The one window: tabs down the left, one field, and the page.
+//!
+//! A tab's web view is built lazily — a tab that has a URL but was never
+//! selected costs no process until you switch to it.
+
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
+
+use adw::prelude::*;
+use gtk::{gio, glib};
+use webkit6::prelude::*;
+use webkit6::WebView;
+
+use crate::pressure::{self, Pressure};
+use std::collections::HashMap;
+
+use crate::bookmarks::Bookmarks;
+use crate::curtain::{self, Curtain};
+use crate::history::History;
+use crate::session::Session;
+use crate::settings;
+use crate::{omnibox, palette::metrics, shield, store};
+
+mod downloads;
+mod find;
+mod items;
+mod preferences;
+pub use preferences::apply_look;
+use find::FindBar;
+use items::{Item, ItemList, Panel};
+
+const BLANK: &str = "blank";
+/// The world the picker and the reader run in: the page can't see it.
+const PICKER_WORLD: &str = "search-tools";
+const PICK_JS: &str = include_str!("../js/pick.js");
+const READER_JS: &str = include_str!("../js/reader.js");
+
+struct Tab {
+    id: u64,
+    url: String,
+    title: String,
+    /// Its own cookie jar, no history, nothing kept when it closes.
+    private: bool,
+    /// Kept at the top as a tile with its letter; never sleeps.
+    pinned: bool,
+    tile: Option<gtk::Button>,
+    /// Tabs that share a page's process (opened by it, with a way back to
+    /// it) share a group; those never sleep, since ending the process would
+    /// end the others'.
+    group: u64,
+    view: Option<WebView>,
+    content: Option<webkit6::UserContentManager>,
+    row: gtk::ListBoxRow,
+    label: gtk::Label,
+    mark: gtk::Stack,
+    icon: gtk::Image,
+    letter: gtk::Label,
+    /// When it was last looked at: the moment it was left, or came forward.
+    last_seen: Instant,
+    /// Where the page was scrolled when it went to sleep.
+    scroll: (f64, f64),
+}
+
+pub struct Browser {
+    window: adw::ApplicationWindow,
+    column: gtk::Box,
+    field: gtk::Overlay,
+    entry: gtk::Entry,
+    list: gtk::ListBox,
+    pins: gtk::FlowBox,
+    stack: gtk::Stack,
+    tabs: RefCell<Vec<Tab>>,
+    current: Cell<Option<u64>>,
+    next_id: Cell<u64>,
+    editing: Cell<bool>,
+    asking: Cell<bool>,
+    /// Tabs closed, newest last, for reopening.
+    closed: RefCell<Vec<(String, String)>>,
+    dirty: Cell<bool>,
+    history: RefCell<History>,
+    history_dirty: Cell<bool>,
+    bookmarks: RefCell<Bookmarks>,
+    toasts: adw::ToastOverlay,
+    curtain: RefCell<Curtain>,
+    sheets: RefCell<HashMap<String, webkit6::UserStyleSheet>>,
+    downloads: downloads::Rows,
+    offers: Rc<ItemList>,
+    offers_box: gtk::Box,
+    panel: Rc<Panel>,
+    find: Rc<FindBar>,
+}
+
+impl Browser {
+    pub fn build(app: &adw::Application) -> Rc<Self> {
+        // The one field: floats in the middle of the page, lifted a little
+        // above centre (dead centre reads as low).
+        let entry = gtk::Entry::builder()
+            .placeholder_text("Search or enter address")
+            .hexpand(true)
+            .has_frame(false)
+            .build();
+        entry.add_css_class("field-entry");
+        let field_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        field_box.add_css_class("field");
+        field_box.append(&entry);
+
+        // What it thinks you mean hangs below the field rather than stacking
+        // with it, so a list that grows never lifts the field out from under
+        // what is being typed.
+        let offers = ItemList::new();
+        let offers_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        offers_box.add_css_class("offers");
+        offers_box.append(&offers.root);
+        offers_box.set_valign(gtk::Align::Start);
+        offers_box.set_margin_top(60);
+        offers_box.set_visible(false);
+        let field = gtk::Overlay::new();
+        field.set_child(Some(&field_box));
+        field.add_overlay(&offers_box);
+        field.set_measure_overlay(&offers_box, false);
+        field.set_halign(gtk::Align::Center);
+        field.set_valign(gtk::Align::Center);
+        field.set_margin_bottom(60);
+        field.set_width_request(metrics::FIELD_WIDTH);
+
+        let list = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::Single)
+            .activate_on_single_click(true)
+            .build();
+        list.add_css_class("tabs");
+
+        let new_tab_row = {
+            let plus = gtk::Image::from_icon_name("list-add-symbolic");
+            plus.set_pixel_size(12);
+            let mark = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            mark.set_size_request(15, 15);
+            mark.set_halign(gtk::Align::Center);
+            mark.append(&plus);
+            let label = gtk::Label::builder().label("New tab").xalign(0.0).build();
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            row.append(&mark);
+            row.append(&label);
+            let button = gtk::Button::builder().child(&row).build();
+            button.add_css_class("tab-row");
+            button.add_css_class("new-tab");
+            button.set_action_name(Some("win.new-tab"));
+            button
+        };
+
+        // No title bar: the strip above the tabs is the window's handle and
+        // carries the three lights, as in the original.
+        let lights = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        lights.add_css_class("lights");
+        for (kind, action) in [
+            ("close", "win.close-window"),
+            ("minimize", "win.minimize"),
+            ("zoom", "win.zoom"),
+        ] {
+            let b = gtk::Button::new();
+            b.add_css_class("light");
+            b.add_css_class(kind);
+            b.set_action_name(Some(action));
+            b.set_focusable(false);
+            lights.append(&b);
+        }
+        let handle = gtk::WindowHandle::new();
+        handle.set_child(Some(&lights));
+
+        let tabs = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        tabs.append(&list);
+        tabs.append(&new_tab_row);
+
+        // Pinned tabs sit at the top as small tiles, a letter each.
+        let pins = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .homogeneous(true)
+            .min_children_per_line(1)
+            .max_children_per_line(7)
+            .column_spacing(4)
+            .row_spacing(4)
+            .halign(gtk::Align::Start)
+            .visible(false)
+            .build();
+        pins.add_css_class("pins");
+
+        let gear = gtk::Button::from_icon_name("preferences-system-symbolic");
+        gear.add_css_class("gear");
+        gear.set_halign(gtk::Align::Start);
+        gear.set_tooltip_text(Some("Settings"));
+        gear.set_action_name(Some("win.settings"));
+
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        column.add_css_class("column");
+        column.set_size_request(metrics::SIDE_MIN, -1);
+        column.append(&handle);
+        column.append(&pins);
+        column.append(
+            &gtk::ScrolledWindow::builder()
+                .vexpand(true)
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .child(&tabs)
+                .build(),
+        );
+        column.append(&gear);
+
+        let stack = gtk::Stack::builder().hexpand(true).vexpand(true).build();
+        stack.add_named(&gtk::Box::new(gtk::Orientation::Vertical, 0), Some(BLANK));
+
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(&stack));
+        overlay.add_overlay(&field);
+        let panel = Panel::new();
+        overlay.add_overlay(&panel.root);
+        let find = FindBar::new();
+        overlay.add_overlay(&find.root);
+
+        let paned = gtk::Paned::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .start_child(&column)
+            .end_child(&overlay)
+            .resize_start_child(false)
+            .shrink_start_child(false)
+            .shrink_end_child(false)
+            .position(metrics::SIDE)
+            .build();
+
+        let toasts = adw::ToastOverlay::new();
+        toasts.set_child(Some(&paned));
+
+        let window = adw::ApplicationWindow::builder()
+            .application(app)
+            .title("Search")
+            .default_width(1280)
+            .default_height(800)
+            .content(&toasts)
+            .build();
+
+        let browser = Rc::new(Browser {
+            window,
+            column,
+            field,
+            entry,
+            list,
+            pins,
+            stack,
+            tabs: RefCell::new(Vec::new()),
+            current: Cell::new(None),
+            next_id: Cell::new(1),
+            editing: Cell::new(false),
+            asking: Cell::new(false),
+            closed: RefCell::new(Vec::new()),
+            dirty: Cell::new(false),
+            history: RefCell::new(store::load("history")),
+            history_dirty: Cell::new(false),
+            bookmarks: RefCell::new(store::load("bookmarks")),
+            toasts,
+            curtain: RefCell::new(store::load("curtain")),
+            sheets: RefCell::new(HashMap::new()),
+            downloads: Rc::new(RefCell::new(Vec::new())),
+            offers,
+            offers_box,
+            panel,
+            find,
+        });
+
+        browser.wire_field();
+        browser.wire_list();
+        browser.install_actions(app);
+        browser.wire_offers();
+        browser.wire_downloads();
+        browser.wire_window();
+        browser
+    }
+
+    pub fn present(&self) {
+        self.window.present();
+    }
+
+    /// What the window opens with: the pages asked for (dev: `SEARCH_URLS`),
+    /// else last session's tabs, else a blank one.
+    pub fn start(self: &Rc<Self>, urls: &[String]) {
+        if !urls.is_empty() {
+            for url in urls {
+                if let Some(url) = omnibox::resolve(url) {
+                    self.new_tab(&url);
+                }
+            }
+        } else if !self.restore() {
+            self.new_tab("");
+        }
+    }
+
+    /// Last session's tabs come back as rows only: none costs a process until
+    /// it is clicked, except the one that was in front.
+    fn restore(self: &Rc<Self>) -> bool {
+        let session: Session = store::load("session");
+        if session.tabs.is_empty() {
+            return false;
+        }
+        let ids: Vec<u64> = session
+            .tabs
+            .iter()
+            .map(|t| {
+                let id = self.add_tab(&t.url, &t.title, None, false);
+                if t.pinned {
+                    self.set_pinned(id, true);
+                }
+                id
+            })
+            .collect();
+        if let Some(id) = ids.get(session.current).or(ids.first()).copied() {
+            self.select(id);
+        }
+        true
+    }
+
+    fn touch(&self) {
+        self.dirty.set(true);
+    }
+
+    fn save_session(&self) {
+        self.dirty.set(false);
+        let (tabs, current) = {
+            let tabs = self.tabs.borrow();
+            let current = tabs.iter().position(|t| Some(t.id) == self.current.get());
+            // A private tab leaves nothing behind, the session included.
+            let kept: Vec<&Tab> = tabs.iter().filter(|t| !t.private).collect();
+            let current = current
+                .and_then(|i| tabs.get(i))
+                .and_then(|front| kept.iter().position(|t| t.id == front.id));
+            (
+                kept.iter().map(|t| (t.url.clone(), t.title.clone(), t.pinned)).collect::<Vec<_>>(),
+                current,
+            )
+        };
+        store::save("session", &Session::from_tabs(&tabs, current));
+    }
+
+    /// Saved a moment after anything changes, and when the window closes.
+    fn wire_window(self: &Rc<Self>) {
+        let this = Rc::downgrade(self);
+        glib::timeout_add_seconds_local(2, move || match this.upgrade() {
+            Some(b) => {
+                if b.dirty.get() {
+                    b.save_session();
+                }
+                if b.history_dirty.replace(false) {
+                    store::save("history", &*b.history.borrow());
+                }
+                glib::ControlFlow::Continue
+            }
+            None => glib::ControlFlow::Break,
+        });
+        let this = Rc::downgrade(self);
+        self.window.connect_close_request(move |_| {
+            if let Some(b) = this.upgrade() {
+                b.save_session();
+                store::save("history", &*b.history.borrow());
+            }
+            glib::Propagation::Proceed
+        });
+    }
+
+    /// Dev: run steps at set times, `SEARCH_DO="3:type:git;6:action:history"`.
+    /// `type` types into the field as a person would; `action` runs a window
+    /// action by name.
+    pub fn dev_steps(self: &Rc<Self>, spec: &str) {
+        for step in spec.split(';') {
+            let mut parts = step.splitn(3, ':');
+            let (Some(secs), Some(kind), Some(arg)) = (parts.next(), parts.next(), parts.next()) else { continue };
+            let (Ok(secs), kind, arg) = (secs.parse::<u32>(), kind.to_owned(), arg.to_owned()) else { continue };
+            let this = self.clone();
+            glib::timeout_add_seconds_local_once(secs, move || match kind.as_str() {
+                "type" => {
+                    this.focus_address();
+                    this.editing.set(true);
+                    this.entry.set_text(&arg);
+                    this.entry.set_position(-1);
+                }
+                "find" => {
+                    if let Some(v) = this.current_view() {
+                        this.find.open(&v);
+                        this.find.set_text(&arg);
+                    }
+                }
+                "js" => {
+                    if let Some(v) = this.current_view() {
+                        v.evaluate_javascript(&arg, Some(PICKER_WORLD), None, gio::Cancellable::NONE, |_| {});
+                    }
+                }
+                "action" => {
+                    let _ = gtk::prelude::WidgetExt::activate_action(&this.window, &format!("win.{arg}"), None);
+                }
+                _ => {}
+            });
+        }
+    }
+
+    /// Bring the nth tab forward (dev: `SEARCH_WAKE=secs:n`).
+    pub fn select_nth(self: &Rc<Self>, n: usize) {
+        let id = self.tabs.borrow().get(n).map(|t| t.id);
+        if let Some(id) = id {
+            self.select(id);
+        }
+    }
+
+    /// Render the window to a PNG without touching the screen (dev:
+    /// `SEARCH_SHOT=path`), for comparing against the original.
+    pub fn shoot(&self, path: &str) -> bool {
+        use gtk::gdk::prelude::PaintableExt;
+        let (w, h) = (self.window.width(), self.window.height());
+        let paintable = gtk::WidgetPaintable::new(Some(&self.window));
+        let snapshot = gtk::Snapshot::new();
+        paintable.snapshot(&snapshot, w as f64, h as f64);
+        let rendered = snapshot.to_node().and_then(|node| {
+            let renderer = self.window.native()?.renderer()?;
+            Some(renderer.render_texture(&node, None))
+        });
+        match rendered {
+            Some(texture) => match texture.save_to_png(path) {
+                Ok(()) => {
+                    eprintln!("shot: {path}");
+                    true
+                }
+                Err(e) => {
+                    eprintln!("shot failed: {e}");
+                    false
+                }
+            },
+            None => {
+                eprintln!("shot failed: nothing rendered ({w}x{h})");
+                false
+            }
+        }
+    }
+
+    // ---- wiring ---------------------------------------------------------
+
+    fn wire_field(self: &Rc<Self>) {
+        let this = Rc::downgrade(self);
+        self.entry.connect_activate(move |e| {
+            if let Some(b) = this.upgrade() {
+                let picked = b.offers.selected_key().filter(|_| b.offers_box.is_visible());
+                b.navigate(&picked.unwrap_or_else(|| e.text().to_string()));
+            }
+        });
+
+        let focus = gtk::EventControllerFocus::new();
+        let this = Rc::downgrade(self);
+        focus.connect_enter(move |_| {
+            if let Some(b) = this.upgrade() {
+                b.editing.set(true);
+            }
+        });
+        let this = Rc::downgrade(self);
+        focus.connect_leave(move |_| {
+            if let Some(b) = this.upgrade() {
+                b.editing.set(false);
+                // Asked for over a page (Ctrl+L): put away when left.
+                if b.asking.replace(false) {
+                    b.sync_field();
+                }
+            }
+        });
+        self.entry.add_controller(focus);
+    }
+
+    fn wire_list(self: &Rc<Self>) {
+        let this = Rc::downgrade(self);
+        self.list.connect_row_selected(move |_, row| {
+            let (Some(b), Some(row)) = (this.upgrade(), row) else { return };
+            if let Ok(id) = row.widget_name().parse::<u64>() {
+                b.select(id);
+            }
+        });
+    }
+
+    fn install_actions(self: &Rc<Self>, app: &adw::Application) {
+        // The actions hold the browser for the life of the window; the cycle
+        // is broken when the process exits.
+        let add = |name: &str, accels: &[&str], f: Rc<dyn Fn(&Rc<Browser>)>| {
+            let action = gio::SimpleAction::new(name, None);
+            let b = self.clone();
+            action.connect_activate(move |_, _| f(&b));
+            self.window.add_action(&action);
+            app.set_accels_for_action(&format!("win.{name}"), accels);
+        };
+
+        add("focus-address", &["<Ctrl>L"], Rc::new(|b| b.focus_address()));
+        add("new-tab", &["<Ctrl>T"], Rc::new(|b| b.new_tab("")));
+        add("close-tab", &["<Ctrl>W"], Rc::new(|b| {
+            if let Some(id) = b.current.get() {
+                b.close_tab(id);
+            }
+        }));
+        add("reload", &["<Ctrl>R", "F5"], Rc::new(|b| {
+            if let Some(v) = b.current_view() {
+                v.reload();
+            }
+        }));
+        add("reload-origin", &["<Ctrl><Alt>R", "<Shift>F5"], Rc::new(|b| {
+            if let Some(v) = b.current_view() {
+                v.reload_bypass_cache();
+            }
+        }));
+        add("back", &["<Alt>Left", "<Ctrl>bracketleft"], Rc::new(|b| {
+            if let Some(v) = b.current_view() {
+                v.go_back();
+            }
+        }));
+        add("forward", &["<Alt>Right", "<Ctrl>bracketright"], Rc::new(|b| {
+            if let Some(v) = b.current_view() {
+                v.go_forward();
+            }
+        }));
+        add("next-tab", &["<Ctrl>Tab", "<Ctrl><Shift>bracketright", "<Ctrl><Shift>braceright"], Rc::new(|b| b.step_tab(1)));
+        add("prev-tab", &["<Ctrl><Shift>Tab", "<Ctrl><Shift>bracketleft", "<Ctrl><Shift>braceleft"], Rc::new(|b| b.step_tab(-1)));
+        add("toggle-sidebar", &["<Ctrl>S"], Rc::new(|b| {
+            b.column.set_visible(!b.column.is_visible());
+        }));
+        add("escape", &["Escape"], Rc::new(|b| {
+            if b.find.is_open() {
+                b.find.close();
+                if let Some(v) = b.current_view() {
+                    v.grab_focus();
+                }
+                return;
+            }
+            if b.panel.is_open() {
+                b.panel.close();
+                b.sync_field();
+                if let Some(v) = b.current_view() {
+                    v.grab_focus();
+                }
+                return;
+            }
+            b.offers_box.set_visible(false);
+            if b.asking.replace(false) {
+                b.sync_field();
+                if let Some(v) = b.current_view() {
+                    v.grab_focus();
+                }
+            }
+        }));
+        add("reopen-tab", &["<Ctrl><Shift>T"], Rc::new(|b| {
+            let last = b.closed.borrow_mut().pop();
+            if let Some((url, title)) = last {
+                let id = b.add_tab(&url, &title, None, false);
+                b.select(id);
+            }
+        }));
+        add("duplicate-tab", &["<Ctrl>D"], Rc::new(|b| {
+            let url = b.current_url();
+            if !url.is_empty() {
+                b.new_tab(&url);
+            }
+        }));
+        add("copy-address", &["<Ctrl><Shift>C"], Rc::new(|b| {
+            let url = b.current_url();
+            if !url.is_empty() {
+                b.window.clipboard().set_text(&url);
+            }
+        }));
+        add("paste-go", &["<Ctrl><Shift>V"], Rc::new(|b| {
+            let this = b.clone();
+            b.window.clipboard().read_text_async(gio::Cancellable::NONE, move |text| {
+                if let Ok(Some(text)) = text {
+                    this.navigate(&text);
+                }
+            });
+        }));
+        add("find", &["<Ctrl>F"], Rc::new(|b| {
+            if let Some(v) = b.current_view() {
+                b.find.open(&v);
+            }
+        }));
+        add("pin-tab", &["<Ctrl><Shift>P"], Rc::new(|b| {
+            if let Some(id) = b.current.get() {
+                let pinned = b.tabs.borrow().iter().any(|t| t.id == id && t.pinned);
+                b.set_pinned(id, !pinned);
+            }
+        }));
+        add("settings", &["<Ctrl>comma"], Rc::new(|b| {
+            let this = Rc::downgrade(b);
+            preferences::show(&b.window, move |on| {
+                if let Some(b) = this.upgrade() {
+                    b.apply_shield(on);
+                }
+            });
+        }));
+        add("hide", &["<Ctrl><Shift>H"], Rc::new(|b| {
+            if let Some(v) = b.current_view() {
+                v.evaluate_javascript(PICK_JS, Some(PICKER_WORLD), None, gio::Cancellable::NONE, |_| {});
+                v.grab_focus();
+            }
+        }));
+        add("hidden-here", &["<Ctrl><Shift>U"], Rc::new(|b| b.open_hidden()));
+        add("reader", &["<Ctrl><Shift>R"], Rc::new(|b| {
+            if let Some(v) = b.current_view() {
+                v.evaluate_javascript(READER_JS, Some(PICKER_WORLD), None, gio::Cancellable::NONE, |_| {});
+            }
+        }));
+        add("private-tab", &["<Ctrl><Shift>N"], Rc::new(|b| {
+            let id = b.add_tab("", "", None, true);
+            b.select(id);
+            b.focus_address();
+        }));
+        add("downloads", &["<Ctrl><Shift>J"], Rc::new(|b| b.open_downloads()));
+        add("bookmark", &["<Ctrl><Shift>B"], Rc::new(|b| b.toggle_bookmark()));
+        add("bookmarks", &["<Ctrl><Alt>B"], Rc::new(|b| b.open_bookmarks()));
+        add("history", &["<Ctrl>Y"], Rc::new(|b| b.open_history()));
+        add("tab-switcher", &["<Ctrl>K"], Rc::new(|b| b.open_tab_switcher()));
+        add("close-window", &[], Rc::new(|b| b.window.close()));
+        add("minimize", &[], Rc::new(|b| b.window.minimize()));
+        add("zoom", &["F11"], Rc::new(|b| {
+            b.window.set_fullscreened(!b.window.is_fullscreen());
+        }));
+
+        for n in 1..=9usize {
+            let action = gio::SimpleAction::new(&format!("tab-{n}"), None);
+            let b = self.clone();
+            action.connect_activate(move |_, _| b.jump_to(n));
+            self.window.add_action(&action);
+            app.set_accels_for_action(&format!("win.tab-{n}"), &[&format!("<Alt>{n}"), &format!("<Ctrl>{n}")]);
+        }
+    }
+
+    // ---- tabs -----------------------------------------------------------
+
+    fn new_tab(self: &Rc<Self>, url: &str) {
+        let id = self.add_tab(url, "", None, false);
+        self.select(id);
+        if url.is_empty() {
+            self.focus_address();
+        }
+    }
+
+    /// A row in the column, with no page behind it yet.
+    fn add_tab(self: &Rc<Self>, url: &str, title: &str, group: Option<u64>, private: bool) -> u64 {
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
+
+        // A blank tab carries the glass until it has a page's own mark.
+        let icon = gtk::Image::new();
+        icon.set_pixel_size(15);
+        if private {
+            icon.set_icon_name(Some("view-conceal-symbolic"));
+            icon.set_pixel_size(13);
+        } else if url.is_empty() {
+            icon.set_icon_name(Some("system-search-symbolic"));
+            icon.set_pixel_size(13);
+        }
+        let letter = gtk::Label::new(Some(&omnibox::initial_for(url)));
+        letter.add_css_class("mark-letter");
+        let mark = gtk::Stack::new();
+        mark.add_css_class("mark");
+        mark.add_named(&letter, Some("letter"));
+        mark.add_named(&icon, Some("icon"));
+        mark.set_valign(gtk::Align::Center);
+        if url.is_empty() || private {
+            mark.set_visible_child_name("icon");
+        }
+
+        let label = gtk::Label::builder()
+            .label(if !title.is_empty() {
+                title.to_owned()
+            } else if url.is_empty() {
+                "New tab".to_owned()
+            } else {
+                omnibox::label_for(url)
+            })
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .build();
+        let close = gtk::Button::from_icon_name("window-close-symbolic");
+        close.add_css_class("tab-close");
+        close.set_valign(gtk::Align::Center);
+        let this = Rc::downgrade(self);
+        close.connect_clicked(move |_| {
+            if let Some(b) = this.upgrade() {
+                b.close_tab(id);
+            }
+        });
+
+        let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        content.append(&mark);
+        content.append(&label);
+        content.append(&close);
+
+        let row = gtk::ListBoxRow::new();
+        row.set_child(Some(&content));
+        row.set_widget_name(&id.to_string());
+        row.add_css_class("tab-row");
+        self.list.append(&row);
+
+        self.tabs.borrow_mut().push(Tab {
+            id,
+            url: url.to_owned(),
+            title: title.to_owned(),
+            private,
+            pinned: false,
+            tile: None,
+            group: group.unwrap_or(id),
+            view: None,
+            content: None,
+            row,
+            label,
+            mark,
+            icon,
+            letter,
+            last_seen: Instant::now(),
+            scroll: (0.0, 0.0),
+        });
+        self.touch();
+        id
+    }
+
+    /// The field is always there on a blank tab, and over a page only while
+    /// it was asked for.
+    fn sync_field(&self) {
+        let blank = self
+            .current
+            .get()
+            .and_then(|id| {
+                self.tabs.borrow().iter().find(|t| t.id == id).map(|t| t.url.is_empty() && t.view.is_none())
+            })
+            .unwrap_or(true);
+        let shown = (blank || self.asking.get()) && !self.panel.is_open();
+        self.field.set_visible(shown);
+        if !shown {
+            self.offers_box.set_visible(false);
+        }
+    }
+
+    fn select(self: &Rc<Self>, id: u64) {
+        if self.current.get() == Some(id) {
+            return;
+        }
+        let Some((row, url, has_view)) = self
+            .tabs
+            .borrow()
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| (t.row.clone(), t.url.clone(), t.view.is_some()))
+        else {
+            return;
+        };
+
+        self.find.close();
+        self.stamp(self.current.get());
+        self.stamp(Some(id));
+        self.current.set(Some(id));
+        // Re-enters through row-selected, which returns early now. A pinned
+        // tab has a tile, not a row, to show it is in front.
+        if self.tabs.borrow().iter().any(|t| t.id == id && t.pinned) {
+            self.list.unselect_all();
+        } else {
+            self.list.select_row(Some(&row));
+        }
+        self.sync_pins();
+
+        self.asking.set(false);
+        if url.is_empty() && !has_view {
+            self.stack.set_visible_child_name(BLANK);
+            self.entry.set_text("");
+            self.sync_field();
+            self.entry.grab_focus();
+        } else {
+            self.touch();
+            if !has_view {
+                self.create_view(id, None);
+            }
+            self.stack.set_visible_child_name(&id.to_string());
+            self.entry.set_text(&url);
+            self.sync_field();
+        }
+    }
+
+    fn close_tab(self: &Rc<Self>, id: u64) {
+        let Some(idx) = self.tabs.borrow().iter().position(|t| t.id == id) else { return };
+        let tab = self.tabs.borrow_mut().remove(idx);
+        if !tab.url.is_empty() {
+            let mut closed = self.closed.borrow_mut();
+            closed.push((tab.url.clone(), tab.title.clone()));
+            let over = closed.len().saturating_sub(25);
+            closed.drain(..over);
+        }
+        self.touch();
+        if let Some(tile) = &tab.tile {
+            if let Some(child) = tile.parent() {
+                self.pins.remove(&child);
+            }
+        }
+        self.list.remove(&tab.row);
+        if let Some(view) = &tab.view {
+            self.stack.remove(view);
+        }
+
+        if self.current.get() == Some(id) {
+            self.current.set(None);
+            let next = {
+                let tabs = self.tabs.borrow();
+                tabs.get(idx.min(tabs.len().saturating_sub(1))).map(|t| t.id)
+            };
+            match next {
+                Some(next) => self.select(next),
+                None => self.new_tab(""),
+            }
+        }
+    }
+
+    fn step_tab(self: &Rc<Self>, delta: isize) {
+        let target = {
+            let tabs = self.tabs.borrow();
+            let Some(cur) = tabs.iter().position(|t| Some(t.id) == self.current.get()) else { return };
+            let len = tabs.len() as isize;
+            tabs[(cur as isize + delta).rem_euclid(len) as usize].id
+        };
+        self.select(target);
+    }
+
+    /// Ctrl/Alt+1…8 jump to that tab; 9 is always the last one.
+    fn jump_to(self: &Rc<Self>, n: usize) {
+        let target = {
+            let tabs = self.tabs.borrow();
+            let idx = if n == 9 { tabs.len().checked_sub(1) } else { Some(n - 1) };
+            idx.and_then(|i| tabs.get(i)).map(|t| t.id)
+        };
+        if let Some(id) = target {
+            self.select(id);
+        }
+    }
+
+    fn current_url(&self) -> String {
+        let id = self.current.get();
+        id.and_then(|id| self.tabs.borrow().iter().find(|t| t.id == id).map(|t| t.url.clone()))
+            .unwrap_or_default()
+    }
+
+    fn current_view(&self) -> Option<WebView> {
+        let id = self.current.get()?;
+        self.tabs.borrow().iter().find(|t| t.id == id)?.view.clone()
+    }
+
+    fn focus_address(&self) {
+        self.column.set_visible(true);
+        self.asking.set(true);
+        self.field.set_visible(true);
+        self.entry.grab_focus();
+    }
+
+    // ---- pages ----------------------------------------------------------
+
+    fn navigate(self: &Rc<Self>, text: &str) {
+        let (Some(url), Some(id)) = (omnibox::resolve(text), self.current.get()) else { return };
+
+        let has_view = {
+            let mut tabs = self.tabs.borrow_mut();
+            let Some(tab) = tabs.iter_mut().find(|t| t.id == id) else { return };
+            tab.url = url.clone();
+            tab.label.set_label(&omnibox::label_for(&url));
+            tab.letter.set_label(&omnibox::initial_for(&url));
+            tab.mark.set_visible_child_name("letter");
+            tab.view.is_some()
+        };
+
+        if has_view {
+            if let Some(v) = self.current_view() {
+                v.load_uri(&url);
+            }
+        } else {
+            self.create_view(id, None); // loads the tab's url
+        }
+        self.stack.set_visible_child_name(&id.to_string());
+        self.entry.set_text(&url);
+        self.asking.set(false);
+        self.offers_box.set_visible(false);
+        self.sync_field();
+        if let Some(v) = self.current_view() {
+            v.grab_focus();
+        }
+    }
+
+    /// The page behind a tab. With `related`, it is the page a script opened
+    /// (a link to a new window, `window.open`): WebKit wants it to share its
+    /// opener's process, and loads the request in it itself.
+    fn create_view(self: &Rc<Self>, id: u64, related: Option<&WebView>) -> WebView {
+        let url = self
+            .tabs
+            .borrow()
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+
+        // Its own content manager, so the ad list can be taken off for a site
+        // that it breaks without touching the others.
+        let content = webkit6::UserContentManager::new();
+        shield::shared().protect(&content);
+        self.hide_things_on(&content);
+        content.register_script_message_handler("curtain", Some(PICKER_WORLD));
+        content.connect_script_message_received(Some("curtain"), {
+            let weak = Rc::downgrade(self);
+            move |_, value| {
+                if let Some(b) = weak.upgrade() {
+                    b.hide_picked(id, &value.to_str());
+                }
+            }
+        });
+        if let Some(tab) = self.tabs.borrow_mut().iter_mut().find(|t| t.id == id) {
+            tab.content = Some(content.clone());
+        }
+        let mut builder = WebView::builder()
+            .user_content_manager(&content)
+            .settings(&frugal_settings());
+        if let Some(opener) = related {
+            builder = builder.related_view(opener);
+        } else if self.tabs.borrow().iter().any(|t| t.id == id && t.private) {
+            // Its own cookie jar; gone with the tab.
+            let session = webkit6::NetworkSession::new_ephemeral();
+            downloads::watch(&session, self.downloads.clone(), self.speaker());
+            builder = builder.network_session(&session);
+        }
+        let view = builder.build();
+        view.set_hexpand(true);
+        view.set_vexpand(true);
+        self.stack.add_named(&view, Some(&id.to_string()));
+
+        let weak: Weak<Self> = Rc::downgrade(self);
+        view.connect_title_notify({
+            let weak = weak.clone();
+            move |v| {
+                if let Some(b) = weak.upgrade() {
+                    b.on_title(id, v.title().map(|s| s.to_string()));
+                }
+            }
+        });
+        view.connect_uri_notify({
+            let weak = weak.clone();
+            move |v| {
+                if let Some(b) = weak.upgrade() {
+                    b.on_uri(id, v.uri().map(|s| s.to_string()));
+                }
+            }
+        });
+        // A page asking for a new window gets a tab; asking to close itself
+        // closes its tab.
+        view.connect_create({
+            let weak = weak.clone();
+            move |opener, _| {
+                let browser = weak.upgrade()?;
+                Some(browser.open_related(opener).upcast::<gtk::Widget>())
+            }
+        });
+        view.connect_close({
+            let weak = weak.clone();
+            move |_| {
+                if let Some(b) = weak.upgrade() {
+                    b.close_tab(id);
+                }
+            }
+        });
+        // WebKit only refuses what it can't show; turning that into a file is
+        // up to the browser: a type it can't display, or a server that says
+        // the response is an attachment.
+        view.connect_decide_policy(|_, decision, kind| {
+            if kind != webkit6::PolicyDecisionType::Response {
+                return false;
+            }
+            let Some(response) = decision.downcast_ref::<webkit6::ResponsePolicyDecision>() else {
+                return false;
+            };
+            let attachment = response
+                .response()
+                .and_then(|r| r.http_headers())
+                .and_then(|h| h.one("Content-Disposition"))
+                .is_some_and(|d| d.trim_start().to_ascii_lowercase().starts_with("attachment"));
+            if attachment || !response.is_mime_type_supported() {
+                decision.download();
+                return true;
+            }
+            false
+        });
+        view.connect_load_changed({
+            let weak = weak.clone();
+            move |v, event| {
+                if event == webkit6::LoadEvent::Finished {
+                    if let Some(b) = weak.upgrade() {
+                        b.record_visit(id, v.uri().as_deref(), v.title().as_deref());
+                    }
+                }
+            }
+        });
+        view.connect_favicon_notify({
+            let weak = weak.clone();
+            move |v| {
+                if let Some(b) = weak.upgrade() {
+                    b.on_favicon(id, v.favicon());
+                }
+            }
+        });
+
+        let scroll = {
+            let mut tabs = self.tabs.borrow_mut();
+            let tab = tabs.iter_mut().find(|t| t.id == id);
+            match tab {
+                Some(tab) => {
+                    tab.view = Some(view.clone());
+                    std::mem::take(&mut tab.scroll)
+                }
+                None => (0.0, 0.0),
+            }
+        };
+        if related.is_some() {
+            return view;
+        }
+        if scroll != (0.0, 0.0) {
+            // Back where it was, once the page is there to be scrolled.
+            let done = Cell::new(false);
+            view.connect_load_changed(move |v, event| {
+                if event == webkit6::LoadEvent::Finished && !done.replace(true) {
+                    v.evaluate_javascript(
+                        &format!("window.scrollTo({}, {})", scroll.0, scroll.1),
+                        None,
+                        None,
+                        gio::Cancellable::NONE,
+                        |_| {},
+                    );
+                }
+            });
+        }
+        // The first loads wait for the ad list, a second at most.
+        let weak_view = view.downgrade();
+        shield::shared().when_ready(move || {
+            if let Some(view) = weak_view.upgrade() {
+                view.load_uri(&url);
+            }
+        });
+        view
+    }
+
+    /// A tab for a page another page opened.
+    fn open_related(self: &Rc<Self>, opener: &WebView) -> WebView {
+        let group = self
+            .tabs
+            .borrow()
+            .iter()
+            .find(|t| t.view.as_ref() == Some(opener))
+            .map(|t| t.group);
+        let private = self
+            .tabs
+            .borrow()
+            .iter()
+            .find(|t| t.view.as_ref() == Some(opener))
+            .is_some_and(|t| t.private);
+        let id = self.add_tab("", "", group, private);
+        let view = self.create_view(id, Some(opener));
+        if let Some(tab) = self.tabs.borrow_mut().iter_mut().find(|t| t.id == id) {
+            tab.view = Some(view.clone());
+        }
+        self.select(id);
+        view
+    }
+
+    // ---- history, offers and panels ---------------------------------------
+
+    fn now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    fn record_visit(&self, id: u64, url: Option<&str>, title: Option<&str>) {
+        let Some(url) = url else { return };
+        if self.tabs.borrow().iter().any(|t| t.id == id && t.private) {
+            return;
+        }
+        self.history.borrow_mut().record(url, title.unwrap_or(""), Self::now());
+        self.history_dirty.set(true);
+    }
+
+    fn items_for_history(&self, query: &str, limit: usize) -> Vec<Item> {
+        self.history
+            .borrow()
+            .search(query, limit, Self::now())
+            .into_iter()
+            .map(|v| Item {
+                title: if v.title.is_empty() { v.url.clone() } else { v.title.clone() },
+                detail: omnibox::label_for(&v.url),
+                key: v.url.clone(),
+            })
+            .collect()
+    }
+
+    /// The places it thinks you mean, under the field, as you type.
+    fn wire_offers(self: &Rc<Self>) {
+        let this = Rc::downgrade(self);
+        self.entry.connect_changed(move |e| {
+            let Some(b) = this.upgrade() else { return };
+            let query = e.text().to_string();
+            // Only what is typed: the field filling itself with the page's
+            // address must not open a list.
+            let typing = b.editing.get() && !query.trim().is_empty();
+            let items = if typing { b.items_for_history(&query, 6) } else { Vec::new() };
+            b.offers_box.set_visible(!items.is_empty());
+            b.offers.set(items);
+        });
+
+        let keys = gtk::EventControllerKey::new();
+        let this = Rc::downgrade(self);
+        keys.connect_key_pressed(move |_, key, _, _| {
+            let Some(b) = this.upgrade() else { return glib::Propagation::Proceed };
+            if !b.offers_box.is_visible() {
+                return glib::Propagation::Proceed;
+            }
+            match key {
+                gtk::gdk::Key::Down => b.offers.move_selection(1),
+                gtk::gdk::Key::Up => b.offers.move_selection(-1),
+                _ => return glib::Propagation::Proceed,
+            }
+            glib::Propagation::Stop
+        });
+        self.entry.add_controller(keys);
+
+        let this = Rc::downgrade(self);
+        self.offers.root.connect_row_activated(move |_, row| {
+            if let Some(b) = this.upgrade() {
+                if let Some(key) = b.offers.key_at(row.index()) {
+                    b.navigate(&key);
+                }
+            }
+        });
+    }
+
+    // ---- pins -------------------------------------------------------------
+
+    fn set_pinned(self: &Rc<Self>, id: u64, pinned: bool) {
+        let (row, letter_of, was) = {
+            let tabs = self.tabs.borrow();
+            let Some(t) = tabs.iter().find(|t| t.id == id) else { return };
+            (t.row.clone(), omnibox::initial_for(&t.url), t.pinned)
+        };
+        if was == pinned {
+            return;
+        }
+        if pinned {
+            let tile = gtk::Button::with_label(&letter_of);
+            tile.add_css_class("pin");
+            let this = Rc::downgrade(self);
+            tile.connect_clicked(move |_| {
+                if let Some(b) = this.upgrade() {
+                    b.select(id);
+                }
+            });
+            self.pins.append(&tile);
+            row.set_visible(false);
+            if let Some(t) = self.tabs.borrow_mut().iter_mut().find(|t| t.id == id) {
+                t.pinned = true;
+                t.tile = Some(tile);
+            }
+        } else {
+            let tile = self.tabs.borrow_mut().iter_mut().find(|t| t.id == id).and_then(|t| {
+                t.pinned = false;
+                t.tile.take()
+            });
+            if let Some(tile) = tile {
+                if let Some(child) = tile.parent() {
+                    self.pins.remove(&child);
+                }
+            }
+            row.set_visible(true);
+        }
+        self.sync_pins();
+        self.touch();
+        // Keep the one in front in front, in whichever place it now is.
+        if self.current.get() == Some(id) {
+            self.current.set(None);
+            self.select(id);
+        }
+    }
+
+    /// The tile row shows when there is a tile; the live one is marked.
+    fn sync_pins(&self) {
+        let tabs = self.tabs.borrow();
+        self.pins.set_visible(tabs.iter().any(|t| t.pinned));
+        for t in tabs.iter() {
+            if let Some(tile) = &t.tile {
+                if Some(t.id) == self.current.get() {
+                    tile.add_css_class("live");
+                } else {
+                    tile.remove_css_class("live");
+                }
+            }
+        }
+    }
+
+    /// The ad list on or off for every page already open, and for new ones.
+    fn apply_shield(&self, on: bool) {
+        let managers: Vec<_> = self.tabs.borrow().iter().filter_map(|t| t.content.clone()).collect();
+        shield::shared().apply(&managers, on);
+    }
+
+    // ---- hiding things ---------------------------------------------------
+
+    fn sheet_for(&self, site: &str) -> Option<webkit6::UserStyleSheet> {
+        let css = self.curtain.borrow().css(site)?;
+        let patterns = curtain::patterns(site);
+        let allow: Vec<&str> = patterns.iter().map(String::as_str).collect();
+        Some(webkit6::UserStyleSheet::new(
+            &css,
+            webkit6::UserContentInjectedFrames::AllFrames,
+            webkit6::UserStyleLevel::User,
+            &allow,
+            &[],
+        ))
+    }
+
+    /// Every site's hidden things, in a new page's content manager; each only
+    /// applies on its own site.
+    fn hide_things_on(&self, content: &webkit6::UserContentManager) {
+        let sites: Vec<String> = self.curtain.borrow().sites().cloned().collect();
+        for site in sites {
+            // One sheet per site, built once and shared by every page. Read
+            // first and drop the borrow before writing.
+            let known = self.sheets.borrow().get(&site).cloned();
+            let sheet = known.or_else(|| {
+                let sheet = self.sheet_for(&site)?;
+                self.sheets.borrow_mut().insert(site.clone(), sheet.clone());
+                Some(sheet)
+            });
+            if let Some(sheet) = sheet {
+                content.add_style_sheet(&sheet);
+            }
+        }
+    }
+
+    /// A site's rules changed: its sheet is replaced in every page.
+    fn refresh_sheet(&self, site: &str) {
+        let old = self.sheets.borrow_mut().remove(site);
+        let new = self.sheet_for(site);
+        if let Some(new) = &new {
+            self.sheets.borrow_mut().insert(site.to_owned(), new.clone());
+        }
+        for tab in self.tabs.borrow().iter() {
+            let Some(content) = &tab.content else { continue };
+            if let Some(old) = &old {
+                content.remove_style_sheet(old);
+            }
+            if let Some(new) = &new {
+                content.add_style_sheet(new);
+            }
+        }
+    }
+
+    /// The picker sent back what was clicked: gone now, and gone next time.
+    fn hide_picked(&self, id: u64, selector: &str) {
+        let Some((url, view)) = self
+            .tabs
+            .borrow()
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| (t.url.clone(), t.view.clone()))
+        else {
+            return;
+        };
+        let Some(site) = curtain::site_of(&url) else { return };
+        if !self.curtain.borrow_mut().add(&site, selector) {
+            return;
+        }
+        store::save("curtain", &*self.curtain.borrow());
+        self.refresh_sheet(&site);
+        // The stylesheet is for the pages to come; this one goes now.
+        if let (Some(view), Some(css)) = (view, self.curtain.borrow().css(&site)) {
+            let script = format!(
+                "(()=>{{let s=document.getElementById('__search_hide')||document.head.appendChild(Object.assign(document.createElement('style'),{{id:'__search_hide'}}));s.textContent={};}})()",
+                serde_json::Value::String(css)
+            );
+            view.evaluate_javascript(&script, Some(PICKER_WORLD), None, gio::Cancellable::NONE, |_| {});
+        }
+        self.toast("Hidden on this site");
+    }
+
+    /// What is hidden on the page in front, to bring any of it back.
+    fn open_hidden(self: &Rc<Self>) {
+        let url = self.current_url();
+        let Some(site) = curtain::site_of(&url) else { return };
+        let this = Rc::downgrade(self);
+        let for_site = site.clone();
+        let provider: Rc<dyn Fn(&str) -> Vec<Item>> = Rc::new(move |q| {
+            let Some(b) = this.upgrade() else { return Vec::new() };
+            let q = q.to_lowercase();
+            let curtain = b.curtain.borrow();
+            curtain
+                .selectors(&for_site)
+                .iter()
+                .filter(|s| q.is_empty() || s.to_lowercase().contains(&q))
+                .map(|s| Item { title: s.clone(), detail: for_site.clone(), key: s.clone() })
+                .collect()
+        });
+        let this = Rc::downgrade(self);
+        let pick: Rc<dyn Fn(&str)> = Rc::new(move |selector| {
+            let Some(b) = this.upgrade() else { return };
+            b.curtain.borrow_mut().remove(&site, selector);
+            store::save("curtain", &*b.curtain.borrow());
+            b.refresh_sheet(&site);
+            if let Some(v) = b.current_view() {
+                v.reload();
+            }
+            b.toast("Shown again");
+        });
+        self.field.set_visible(false);
+        self.panel.open("What is hidden here", provider, pick);
+    }
+
+    /// A way to tell the person something, for code that outlives a borrow.
+    fn speaker(self: &Rc<Self>) -> Rc<dyn Fn(String)> {
+        let this = Rc::downgrade(self);
+        Rc::new(move |text| {
+            if let Some(b) = this.upgrade() {
+                b.toast(&text);
+            }
+        })
+    }
+
+    fn wire_downloads(self: &Rc<Self>) {
+        if let Some(session) = webkit6::NetworkSession::default() {
+            downloads::watch(&session, self.downloads.clone(), self.speaker());
+        }
+    }
+
+    fn open_downloads(self: &Rc<Self>) {
+        let this = Rc::downgrade(self);
+        let provider: Rc<dyn Fn(&str) -> Vec<Item>> = Rc::new(move |q| {
+            let Some(b) = this.upgrade() else { return Vec::new() };
+            let q = q.to_lowercase();
+            let rows = b.downloads.borrow();
+            rows.iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, r)| q.is_empty() || r.name.to_lowercase().contains(&q))
+                .map(|(i, r)| Item {
+                    title: if r.name.is_empty() { "Starting…".to_owned() } else { r.name.clone() },
+                    detail: downloads::describe(&r.state),
+                    key: i.to_string(),
+                })
+                .collect()
+        });
+        let this = Rc::downgrade(self);
+        let pick: Rc<dyn Fn(&str)> = Rc::new(move |key| {
+            let Some(b) = this.upgrade() else { return };
+            let row = key.parse::<usize>().ok().and_then(|i| b.downloads.borrow().get(i).cloned());
+            if let Some(row) = row.filter(|r| r.state == downloads::State::Done) {
+                let uri = gio::File::for_path(&row.path).uri();
+                let _ = gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE);
+            }
+        });
+        self.field.set_visible(false);
+        self.panel.open("Downloads", provider, pick);
+    }
+
+    fn toast(&self, text: &str) {
+        let toast = adw::Toast::new(text);
+        toast.set_timeout(2);
+        self.toasts.add_toast(toast);
+    }
+
+    /// Bookmark this page, or take it off if it already is.
+    fn toggle_bookmark(&self) {
+        let id = self.current.get();
+        let page = id.and_then(|id| {
+            self.tabs.borrow().iter().find(|t| t.id == id).map(|t| (t.url.clone(), t.title.clone()))
+        });
+        let Some((url, title)) = page.filter(|(u, _)| !u.is_empty()) else { return };
+        let kept = self.bookmarks.borrow_mut().toggle(&url, &title, Self::now());
+        store::save("bookmarks", &*self.bookmarks.borrow());
+        self.toast(if kept { "Bookmarked" } else { "Bookmark removed" });
+    }
+
+    fn open_bookmarks(self: &Rc<Self>) {
+        let this = Rc::downgrade(self);
+        let provider: Rc<dyn Fn(&str) -> Vec<Item>> = Rc::new(move |q| {
+            let Some(b) = this.upgrade() else { return Vec::new() };
+            let marks = b.bookmarks.borrow();
+            marks
+                .search(q)
+                .into_iter()
+                .map(|m| Item {
+                    title: if m.title.is_empty() { m.url.clone() } else { m.title.clone() },
+                    detail: omnibox::label_for(&m.url),
+                    key: m.url.clone(),
+                })
+                .collect()
+        });
+        let this = Rc::downgrade(self);
+        let pick: Rc<dyn Fn(&str)> = Rc::new(move |url| {
+            if let Some(b) = this.upgrade() {
+                b.navigate(url);
+            }
+        });
+        self.field.set_visible(false);
+        self.panel.open("Search bookmarks", provider, pick);
+    }
+
+    fn open_history(self: &Rc<Self>) {
+        let this = Rc::downgrade(self);
+        let provider: Rc<dyn Fn(&str) -> Vec<Item>> = Rc::new(move |q| {
+            this.upgrade().map(|b| b.items_for_history(q, 60)).unwrap_or_default()
+        });
+        let this = Rc::downgrade(self);
+        let pick: Rc<dyn Fn(&str)> = Rc::new(move |url| {
+            if let Some(b) = this.upgrade() {
+                b.navigate(url);
+            }
+        });
+        self.field.set_visible(false);
+        self.panel.open("Search history", provider, pick);
+    }
+
+    /// The open tabs by name, to go to one.
+    fn open_tab_switcher(self: &Rc<Self>) {
+        let this = Rc::downgrade(self);
+        let provider: Rc<dyn Fn(&str) -> Vec<Item>> = Rc::new(move |q| {
+            let Some(b) = this.upgrade() else { return Vec::new() };
+            let q = q.to_lowercase();
+            b.tabs
+                .borrow()
+                .iter()
+                .filter(|t| {
+                    q.is_empty() || t.title.to_lowercase().contains(&q) || t.url.to_lowercase().contains(&q)
+                })
+                .map(|t| Item {
+                    title: if !t.title.is_empty() {
+                        t.title.clone()
+                    } else if t.url.is_empty() {
+                        "New tab".to_owned()
+                    } else {
+                        omnibox::label_for(&t.url)
+                    },
+                    detail: omnibox::label_for(&t.url),
+                    key: t.id.to_string(),
+                })
+                .collect()
+        });
+        let this = Rc::downgrade(self);
+        let pick: Rc<dyn Fn(&str)> = Rc::new(move |key| {
+            if let (Some(b), Ok(id)) = (this.upgrade(), key.parse::<u64>()) {
+                b.select(id);
+            }
+        });
+        self.field.set_visible(false);
+        self.panel.open("Go to tab", provider, pick);
+    }
+
+    // ---- sleep ----------------------------------------------------------
+
+    fn stamp(&self, id: Option<u64>) {
+        let Some(id) = id else { return };
+        if let Some(tab) = self.tabs.borrow_mut().iter_mut().find(|t| t.id == id) {
+            tab.last_seen = Instant::now();
+        }
+    }
+
+    /// How long a tab may go unseen before it gives its page back: half an
+    /// hour, five minutes when memory is short and nothing when it is
+    /// critical. `SEARCH_SLEEP_AFTER` (seconds) replaces the half hour, for
+    /// measurements.
+    fn sleep_wait() -> Duration {
+        let base = std::env::var("SEARCH_SLEEP_AFTER")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(Duration::from_secs)
+            .unwrap_or_else(|| settings::get().sleep.wait());
+        match pressure::read() {
+            Pressure::Normal => base,
+            Pressure::Warning => base.min(Duration::from_secs(5 * 60)),
+            Pressure::Critical => Duration::ZERO,
+        }
+    }
+
+    /// Started once, at launch.
+    pub fn watch_for_sleep(self: &Rc<Self>) {
+        let base = Self::sleep_wait().as_secs().max(1);
+        let every = (base / 4).clamp(5, 60) as u32;
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_seconds_local(every, move || match weak.upgrade() {
+            Some(b) => {
+                b.sleep_idle();
+                glib::ControlFlow::Continue
+            }
+            None => glib::ControlFlow::Break,
+        });
+    }
+
+    /// Every tab left alone long enough lets its page go. Never the one on
+    /// screen, one playing sound, or one still loading: waking those couldn't
+    /// give back what they were doing.
+    fn sleep_idle(self: &Rc<Self>) {
+        let wait = Self::sleep_wait();
+        let now = Instant::now();
+        let current = self.current.get();
+        if std::env::var_os("SEARCH_DEBUG_SLEEP").is_some() {
+            for t in self.tabs.borrow().iter() {
+                eprintln!(
+                    "sleep: tab {} current={} idle={}s wait={}s view={} audio={:?} loading={:?}",
+                    t.id,
+                    Some(t.id) == current,
+                    now.duration_since(t.last_seen).as_secs(),
+                    wait.as_secs(),
+                    t.view.is_some(),
+                    t.view.as_ref().map(|v| v.is_playing_audio()),
+                    t.view.as_ref().map(|v| v.is_loading()),
+                );
+            }
+        }
+        let mut idle: Vec<(u64, Instant, WebView)> = self
+            .tabs
+            .borrow()
+            .iter()
+            .filter(|t| Some(t.id) != current && !t.private && !t.pinned && now.duration_since(t.last_seen) >= wait)
+            .filter(|t| !self.tabs.borrow().iter().any(|o| o.id != t.id && o.group == t.group))
+            .filter_map(|t| t.view.clone().map(|v| (t.id, t.last_seen, v)))
+            .filter(|(_, _, v)| !v.is_playing_audio() && !v.is_loading())
+            .collect();
+        idle.sort_by_key(|(_, seen, _)| *seen); // the one left longest first
+        for (id, _, view) in idle {
+            self.put_to_sleep(id, view);
+        }
+    }
+
+    fn put_to_sleep(self: &Rc<Self>, id: u64, view: WebView) {
+        let weak = Rc::downgrade(self);
+        let held = view.clone();
+        view.evaluate_javascript(
+            "window.scrollX + ',' + window.scrollY",
+            None,
+            None,
+            gio::Cancellable::NONE,
+            move |result| {
+                let Some(b) = weak.upgrade() else { return };
+                let scroll = result
+                    .ok()
+                    .map(|v| v.to_str().to_string())
+                    .and_then(|s| {
+                        let (x, y) = s.split_once(',')?;
+                        Some((x.parse().ok()?, y.parse().ok()?))
+                    })
+                    .unwrap_or((0.0, 0.0));
+                b.finish_sleep(id, &held, scroll);
+            },
+        );
+    }
+
+    fn finish_sleep(self: &Rc<Self>, id: u64, view: &WebView, scroll: (f64, f64)) {
+        if self.current.get() == Some(id) {
+            return; // came forward while the scroll was being read
+        }
+        let mut tabs = self.tabs.borrow_mut();
+        let Some(tab) = tabs.iter_mut().find(|t| t.id == id) else { return };
+        if tab.view.as_ref() != Some(view) {
+            return;
+        }
+        tab.view = None;
+        tab.scroll = scroll;
+        drop(tabs);
+        // WebKit keeps a closed page's process cached for reuse, which is
+        // exactly the memory this is meant to give back: end it now.
+        view.terminate_web_process();
+        self.stack.remove(view);
+    }
+
+    fn on_title(&self, id: u64, title: Option<String>) {
+        let Some(title) = title.filter(|t| !t.is_empty()) else { return };
+        if let Some(tab) = self.tabs.borrow_mut().iter_mut().find(|t| t.id == id) {
+            tab.label.set_label(&title);
+            tab.row.set_tooltip_text(Some(&title));
+            tab.title = title.clone();
+        }
+        self.touch();
+        if self.current.get() == Some(id) {
+            self.window.set_title(Some(&title));
+        }
+    }
+
+    fn on_uri(&self, id: u64, uri: Option<String>) {
+        let Some(uri) = uri.filter(|u| !u.is_empty()) else { return };
+        if let Some(tab) = self.tabs.borrow_mut().iter_mut().find(|t| t.id == id) {
+            tab.url = uri.clone();
+        }
+        self.touch();
+        // Never rewrite the field while the user is typing in it.
+        if self.current.get() == Some(id) && !self.editing.get() {
+            self.entry.set_text(&uri);
+        }
+    }
+
+    fn on_favicon(&self, id: u64, icon: Option<gtk::gdk::Texture>) {
+        if let Some(tab) = self.tabs.borrow().iter().filter(|t| !t.private).find(|t| t.id == id) {
+            match icon {
+                Some(texture) => {
+                    tab.icon.set_paintable(Some(&texture));
+                    tab.mark.set_visible_child_name("icon");
+                }
+                None => tab.mark.set_visible_child_name("letter"),
+            }
+        }
+    }
+}
+
+/// One set of WebKit settings for every page, tuned to hold less: no page
+/// cache for back/forward (it keeps whole pages in memory), and no media that
+/// starts playing on its own.
+fn frugal_settings() -> webkit6::Settings {
+    thread_local! {
+        static SETTINGS: webkit6::Settings = {
+            let s = webkit6::Settings::new();
+            s.set_enable_page_cache(false);
+            s.set_media_playback_requires_user_gesture(true);
+            // Tests only: a page may open windows without a click.
+            if std::env::var_os("SEARCH_ALLOW_POPUPS").is_some() {
+                s.set_javascript_can_open_windows_automatically(true);
+            }
+            s
+        };
+    }
+    SETTINGS.with(|s| s.clone())
+}

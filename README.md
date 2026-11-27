@@ -1,0 +1,53 @@
+# Search for Linux
+
+A small, fast, quiet web browser, after [Search](https://github.com/driceroland/Search)
+for the Mac. Tabs down the left and the page; one field; nothing in the way.
+Written in Rust on GTK 4, libadwaita and WebKitGTK.
+
+This is a port of the idea and the look, not of the code: the original is
+SwiftUI on WKWebView, which has no Linux equivalent. See `CHANGELOG.md` for
+what is done and what is not.
+
+## Build
+
+Needs GTK 4.12+, libadwaita 1.4+, WebKitGTK 6.0 (2.42+) and a Rust toolchain.
+
+```sh
+# Arch
+sudo pacman -S gtk4 libadwaita webkitgtk-6.0
+# Debian/Ubuntu 24.04
+sudo apt install libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev
+
+cargo run                 # development
+./install.sh              # release build, installed under ~/.local
+```
+
+## Keyboard
+
+`Ctrl` is the original's `⌘`, and `Alt` its `⌥`.
+
+| | |
+|---|---|
+| `Ctrl+L` address · `Ctrl+K` switch tab · `Ctrl+T` new · `Ctrl+W` close · `Ctrl+Shift+T` reopen | `Ctrl+[` `Ctrl+]` or `Alt+←` `Alt+→` back, forward |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` next, previous tab · `Ctrl+1`–`9` jump | `Ctrl+S` fold the column · `F11` full screen |
+| `Ctrl+Shift+B` bookmark · `Ctrl+Alt+B` bookmarks | `Ctrl+Y` history · `Ctrl+Shift+J` downloads |
+| `Ctrl+Shift+R` reading mode · `Ctrl+F` find | `Ctrl+Shift+H` hide something · `Ctrl+Shift+U` what is hidden |
+| `Ctrl+D` duplicate · `Ctrl+Shift+C` copy address · `Ctrl+Shift+V` paste and go | `Ctrl+Shift+P` pin · `Ctrl+Shift+N` private tab · `Ctrl+,` settings |
+| `F5` / `Ctrl+R` reload · `Ctrl+Alt+R` reload from origin | `Esc` puts away whatever is open |
+
+## Where things are
+
+Small JSON files in `~/.local/share/search/` (tabs, history, bookmarks, hidden
+things, settings): readable by you, nowhere else. There is no server and no
+telemetry. Passwords are not stored yet.
+
+## Testing without a screen
+
+`SEARCH_DATA=dir` keeps all data elsewhere. The dev hooks `SEARCH_URLS`,
+`SEARCH_DO`, `SEARCH_SHOT` and `SEARCH_LOOK` open pages, run steps, render the
+window to a PNG and pick a look, so it can run headless:
+
+```sh
+WLR_BACKENDS=headless WLR_RENDERER=pixman SEARCH_DATA=/tmp/s \
+  SEARCH_URLS=example.com SEARCH_SHOT=/tmp/s.png cage -- target/debug/search
+```

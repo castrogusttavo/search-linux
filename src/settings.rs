@@ -1,0 +1,110 @@
+//! The few choices a person makes, kept as one small JSON file: how the frame
+//! looks, how soon unused tabs sleep, whether the ad blocker is on. Read once
+//! at launch and written when changed.
+
+use std::cell::RefCell;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::store;
+
+/// Light, dark, or whatever the system is doing.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Look {
+    Light,
+    Dark,
+    #[default]
+    System,
+}
+
+/// How soon tabs sleep: what someone decides is how much a waking tab bothers
+/// them, not how many minutes.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SleepPace {
+    Later,
+    #[default]
+    Normal,
+    Sooner,
+}
+
+impl SleepPace {
+    pub fn wait(self) -> Duration {
+        Duration::from_secs(match self {
+            SleepPace::Later => 2 * 60 * 60,
+            SleepPace::Normal => 30 * 60,
+            SleepPace::Sooner => 10 * 60,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    pub look: Look,
+    pub sleep: SleepPace,
+    /// On unless somebody said otherwise.
+    pub shield: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { look: Look::System, sleep: SleepPace::Normal, shield: true }
+    }
+}
+
+thread_local! {
+    static CURRENT: RefCell<Settings> = RefCell::new(store::load("settings"));
+}
+
+pub fn get() -> Settings {
+    CURRENT.with(|s| s.borrow().clone())
+}
+
+pub fn update(change: impl FnOnce(&mut Settings)) {
+    CURRENT.with(|s| {
+        let mut s = s.borrow_mut();
+        change(&mut s);
+        store::save("settings", &*s);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_the_originals() {
+        let s = Settings::default();
+        assert_eq!(s.look, Look::System);
+        assert_eq!(s.sleep, SleepPace::Normal);
+        assert!(s.shield);
+    }
+
+    #[test]
+    fn paces_are_ten_thirty_and_a_hundred_twenty_minutes() {
+        assert_eq!(SleepPace::Sooner.wait().as_secs(), 600);
+        assert_eq!(SleepPace::Normal.wait().as_secs(), 1800);
+        assert_eq!(SleepPace::Later.wait().as_secs(), 7200);
+    }
+
+    #[test]
+    fn a_partial_or_unknown_file_fills_in_the_defaults() {
+        let s: Settings = serde_json::from_str(r#"{"look":"dark"}"#).unwrap();
+        assert_eq!(s.look, Look::Dark);
+        assert!(s.shield);
+        // A value from a newer version is not a crash: the caller falls back.
+        let bad: Result<Settings, _> = serde_json::from_str(r#"{"look":"sepia"}"#);
+        assert!(bad.is_err());
+        assert_eq!(bad.unwrap_or_default(), Settings::default());
+    }
+
+    #[test]
+    fn round_trips() {
+        let s = Settings { look: Look::Light, sleep: SleepPace::Sooner, shield: false };
+        let back: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert_eq!(s, back);
+    }
+}
