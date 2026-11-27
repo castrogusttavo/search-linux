@@ -107,12 +107,43 @@ fn launch(app: &adw::Application) -> Rc<browser::Browser> {
 
 /// Tell WebKit how much a page's process may hold before it starts giving
 /// caches back. Applies to processes started after this, so before any page.
+///
+/// A fixed small number made heavy pages (a design tool, a video call) sit above the limit
+/// all the time, so WebKit trimmed in a loop and the page stalled. The limit follows the
+/// machine instead: a quarter of the RAM, between 768 MB and 4 GB per web process. Idle tabs
+/// are still put to sleep by `pressure`, so this only decides when a *busy* page is trimmed.
 fn limit_web_memory() {
     let mut settings = webkit6::MemoryPressureSettings::new();
-    settings.set_memory_limit(768); // MB per web process
+    settings.set_memory_limit(web_memory_limit_mb(total_ram_mb()));
     // Strict first: WebKit insists the conservative one stays below it.
-    settings.set_strict_threshold(0.75); // trim hard at three quarters
-    settings.set_conservative_threshold(0.5); // start trimming at half of it
+    settings.set_strict_threshold(0.85); // trim hard at 85% of the limit
+    settings.set_conservative_threshold(0.7); // start trimming at 70% of it
     // No kill threshold: a page is trimmed, never killed.
     webkit6::NetworkSession::set_memory_pressure_settings(&mut settings);
+}
+
+/// MB per web process for a machine with `ram_mb` of memory.
+fn web_memory_limit_mb(ram_mb: u32) -> u32 {
+    (ram_mb / 4).clamp(768, 4096)
+}
+
+fn total_ram_mb() -> u32 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<u64>().ok()))
+        .map(|kb| (kb / 1024) as u32)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::web_memory_limit_mb;
+
+    #[test]
+    fn the_web_limit_follows_the_machine() {
+        assert_eq!(web_memory_limit_mb(0), 768, "unknown RAM keeps the old limit");
+        assert_eq!(web_memory_limit_mb(2048), 768);
+        assert_eq!(web_memory_limit_mb(15730), 3932);
+        assert_eq!(web_memory_limit_mb(65536), 4096);
+    }
 }
