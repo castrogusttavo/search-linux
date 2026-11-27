@@ -26,6 +26,18 @@ fn shade(light: f32, dark: f32, dim: bool) -> String {
     }
 }
 
+/// The eight washes behind a space's column.
+const TINTS: [(u8, u8, u8); 8] = [
+    (255, 80, 70),
+    (255, 150, 50),
+    (240, 200, 40),
+    (60, 190, 100),
+    (40, 190, 190),
+    (70, 130, 255),
+    (150, 100, 240),
+    (245, 100, 170),
+];
+
 pub fn css(dim: bool) -> String {
     let ground = grey(1.0, 0.11, dim);
     let ink = grey(0.09, 0.93, dim);
@@ -40,6 +52,16 @@ pub fn css(dim: bool) -> String {
     let pin_live = shade(0.10, 0.112, dim);
     let glow = if dim { "rgba(0,0,0,0.35)" } else { "rgba(0,0,0,0.06)" };
     let glow_list = if dim { "rgba(0,0,0,0.35)" } else { "rgba(0,0,0,0.07)" };
+
+    // One explicit rule per wash: GTK's CSS has no attribute selectors.
+    let mut washes = String::new();
+    for (n, (r, g, b)) in TINTS.iter().enumerate() {
+        let n = n + 1;
+        washes.push_str(&format!(
+            ".space-dot.wash-{n} {{ background-color: rgb({r},{g},{b}); }}\n\
+             .column.wash-{n} {{ background-color: color-mix(in srgb, {ground} 91%, rgb({r},{g},{b})); }}\n"
+        ));
+    }
 
     format!(
         r#"
@@ -160,6 +182,32 @@ entry.field-entry:focus-within {{
   font-size: 13px;
 }}
 entry.field-entry > text {{ min-height: 22px; }}
+
+/* ---- spaces ----------------------------------------------------------- */
+
+.space-bar {{ margin: 4px 6px 10px 0; }}
+.space-dot {{
+  min-width: 12px;
+  min-height: 12px;
+  padding: 0;
+  border-radius: 6px;
+  border: none;
+  box-shadow: none;
+  background-image: none;
+  background-color: {faint};
+}}
+.space-dot.current {{ box-shadow: 0 0 0 2px {ground}, 0 0 0 3px {muted}; }}
+.space-add {{
+  min-width: 18px;
+  min-height: 18px;
+  padding: 0;
+  border: none;
+  box-shadow: none;
+  background: none;
+  color: {faint};
+}}
+.space-add:hover {{ color: {muted}; }}
+{washes}
 
 /* ---- pins and the gear ---------------------------------------------- */
 

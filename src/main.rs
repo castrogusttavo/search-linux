@@ -7,6 +7,7 @@ mod palette;
 mod pressure;
 mod settings;
 mod session;
+mod space;
 mod shield;
 mod store;
 

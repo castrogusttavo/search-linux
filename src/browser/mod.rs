@@ -4,6 +4,7 @@
 //! selected costs no process until you switch to it.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
@@ -13,12 +14,13 @@ use webkit6::prelude::*;
 use webkit6::WebView;
 
 use crate::pressure::{self, Pressure};
-use std::collections::HashMap;
+
 
 use crate::bookmarks::Bookmarks;
 use crate::curtain::{self, Curtain};
 use crate::history::History;
 use crate::session::Session;
+use crate::space::{self, Space};
 use crate::settings;
 use crate::{omnibox, palette::metrics, shield, store};
 
@@ -42,6 +44,8 @@ struct Tab {
     title: String,
     /// Its own cookie jar, no history, nothing kept when it closes.
     private: bool,
+    /// The space it is in.
+    space: u64,
     /// A page has been shown in it. A tab that only ever produced a download
     /// has nothing to keep.
     had_page: bool,
@@ -91,6 +95,12 @@ pub struct Browser {
     /// The tab the context menu was opened on, and the one menu it uses.
     menu_tab: Cell<u64>,
     menu: gtk::PopoverMenu,
+    spaces: RefCell<Vec<Space>>,
+    space: Cell<u64>,
+    space_bar: gtk::Box,
+    menu_space: Cell<u64>,
+    /// The tab last in front in each space, to come back to.
+    last_in_space: RefCell<HashMap<u64, u64>>,
     offers: Rc<ItemList>,
     offers_box: gtk::Box,
     panel: Rc<Panel>,
@@ -208,7 +218,15 @@ impl Browser {
                 .child(&tabs)
                 .build(),
         );
-        column.append(&gear);
+        let space_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        space_bar.add_css_class("space-bar");
+        space_bar.set_hexpand(true);
+        space_bar.set_halign(gtk::Align::End);
+        space_bar.set_valign(gtk::Align::Center);
+        let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        bottom.append(&gear);
+        bottom.append(&space_bar);
+        column.append(&bottom);
 
         let stack = gtk::Stack::builder().hexpand(true).vexpand(true).build();
         stack.add_named(&gtk::Box::new(gtk::Orientation::Vertical, 0), Some(BLANK));
@@ -266,6 +284,11 @@ impl Browser {
             downloads: Rc::new(RefCell::new(Vec::new())),
             menu_tab: Cell::new(0),
             menu: gtk::PopoverMenu::from_model(None::<&gio::MenuModel>),
+            spaces: RefCell::new(vec![space::home()]),
+            space: Cell::new(space::home().id),
+            space_bar,
+            menu_space: Cell::new(0),
+            last_in_space: RefCell::new(HashMap::new()),
             offers,
             offers_box,
             panel,
@@ -275,6 +298,8 @@ impl Browser {
         browser.wire_field();
         browser.wire_list();
         browser.install_actions(app);
+        browser.refresh_space_bar();
+        browser.apply_space();
         browser.wire_offers();
         browser.wire_downloads();
         browser.wire_window();
@@ -306,19 +331,37 @@ impl Browser {
         if session.tabs.is_empty() {
             return false;
         }
+        let (spaces, current) = space::repaired(session.spaces.clone(), session.space);
+        let first = spaces[0].id;
+        *self.spaces.borrow_mut() = spaces;
+        self.space.set(current);
         let ids: Vec<u64> = session
             .tabs
             .iter()
             .map(|t| {
                 let id = self.add_tab(&t.url, &t.title, None, false);
+                // A tab from before spaces, or from one since deleted, is in the first.
+                let known = self.spaces.borrow().iter().any(|s| s.id == t.space);
+                if let Some(tab) = self.tabs.borrow_mut().iter_mut().find(|x| x.id == id) {
+                    tab.space = if known { t.space } else { first };
+                }
                 if t.pinned {
                     self.set_pinned(id, true);
                 }
                 id
             })
             .collect();
-        if let Some(id) = ids.get(session.current).or(ids.first()).copied() {
-            self.select(id);
+        self.refresh_space_bar();
+        self.apply_space();
+        let front = ids.get(session.current).or(ids.first()).copied();
+        // The one that was in front, if it is in the space that was.
+        let in_front_space = front.filter(|id| self.tabs.borrow().iter().any(|t| t.id == *id && t.space == current));
+        let pick = in_front_space.or_else(|| {
+            self.tabs.borrow().iter().find(|t| t.space == current).map(|t| t.id)
+        });
+        match pick {
+            Some(id) => self.select(id),
+            None => self.new_tab(""),
         }
         true
     }
@@ -338,11 +381,14 @@ impl Browser {
                 .and_then(|i| tabs.get(i))
                 .and_then(|front| kept.iter().position(|t| t.id == front.id));
             (
-                kept.iter().map(|t| (t.url.clone(), t.title.clone(), t.pinned)).collect::<Vec<_>>(),
+                kept.iter().map(|t| (t.url.clone(), t.title.clone(), t.pinned, t.space)).collect::<Vec<_>>(),
                 current,
             )
         };
-        store::save("session", &Session::from_tabs(&tabs, current));
+        let mut session = Session::from_tabs(&tabs, current);
+        session.spaces = self.spaces.borrow().clone();
+        session.space = self.space.get();
+        store::save("session", &session);
     }
 
     /// Saved a moment after anything changes, and when the window closes.
@@ -400,6 +446,15 @@ impl Browser {
                 "move" => {
                     if let Some((a, b)) = arg.split_once(',').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))) {
                         this.move_tab(a, b);
+                    }
+                }
+                "space" => this.add_space(&arg),
+                "goto-space" => {
+                    if let Ok(n) = arg.parse::<usize>() {
+                        let id = this.spaces.borrow().get(n).map(|s| s.id);
+                        if let Some(id) = id {
+                            this.switch_space(id);
+                        }
                     }
                 }
                 "action" => {
@@ -624,6 +679,9 @@ impl Browser {
         add("bookmarks", &["<Ctrl><Alt>B"], Rc::new(|b| b.open_bookmarks()));
         add("history", &["<Ctrl>Y"], Rc::new(|b| b.open_history()));
         add("tab-switcher", &["<Ctrl>K"], Rc::new(|b| b.open_tab_switcher()));
+        add("new-space", &["<Ctrl><Alt>N"], Rc::new(|b| b.new_space()));
+        add("space-rename", &[], Rc::new(|b| b.rename_space(b.menu_space.get())));
+        add("space-delete", &[], Rc::new(|b| b.delete_space(b.menu_space.get())));
         add("menu-pin", &[], Rc::new(|b| {
             let id = b.menu_tab.get();
             let pinned = b.tabs.borrow().iter().any(|t| t.id == id && t.pinned);
@@ -664,7 +722,19 @@ impl Browser {
             let b = self.clone();
             action.connect_activate(move |_, _| b.jump_to(n));
             self.window.add_action(&action);
-            app.set_accels_for_action(&format!("win.tab-{n}"), &[&format!("<Alt>{n}"), &format!("<Ctrl>{n}")]);
+            app.set_accels_for_action(&format!("win.tab-{n}"), &[&format!("<Ctrl>{n}")]);
+
+            // Alt+1…9 go to a space, the way Control+1…9 do in the original.
+            let action = gio::SimpleAction::new(&format!("space-{n}"), None);
+            let b = self.clone();
+            action.connect_activate(move |_, _| {
+                let id = b.spaces.borrow().get(n - 1).map(|s| s.id);
+                if let Some(id) = id {
+                    b.switch_space(id);
+                }
+            });
+            self.window.add_action(&action);
+            app.set_accels_for_action(&format!("win.space-{n}"), &[&format!("<Alt>{n}")]);
         }
     }
 
@@ -743,6 +813,7 @@ impl Browser {
             url: url.to_owned(),
             title: title.to_owned(),
             private,
+            space: self.space.get(),
             had_page: false,
             pinned: false,
             tile: None,
@@ -782,15 +853,22 @@ impl Browser {
         if self.current.get() == Some(id) {
             return;
         }
-        let Some((row, url, has_view)) = self
+        let Some((row, url, has_view, space)) = self
             .tabs
             .borrow()
             .iter()
             .find(|t| t.id == id)
-            .map(|t| (t.row.clone(), t.url.clone(), t.view.is_some()))
+            .map(|t| (t.row.clone(), t.url.clone(), t.view.is_some(), t.space))
         else {
             return;
         };
+        // A tab in another space brings that space with it.
+        if space != self.space.get() {
+            self.space.set(space);
+            self.apply_space();
+            self.refresh_space_bar();
+        }
+        self.last_in_space.borrow_mut().insert(space, id);
 
         self.find.close();
         self.stamp(self.current.get());
@@ -860,10 +938,12 @@ impl Browser {
 
     fn step_tab(self: &Rc<Self>, delta: isize) {
         let target = {
+            let space = self.space.get();
             let tabs = self.tabs.borrow();
-            let Some(cur) = tabs.iter().position(|t| Some(t.id) == self.current.get()) else { return };
-            let len = tabs.len() as isize;
-            tabs[(cur as isize + delta).rem_euclid(len) as usize].id
+            let here: Vec<&Tab> = tabs.iter().filter(|t| t.space == space).collect();
+            let Some(cur) = here.iter().position(|t| Some(t.id) == self.current.get()) else { return };
+            let len = here.len() as isize;
+            here[(cur as isize + delta).rem_euclid(len) as usize].id
         };
         self.select(target);
     }
@@ -871,9 +951,11 @@ impl Browser {
     /// Ctrl/Alt+1…8 jump to that tab; 9 is always the last one.
     fn jump_to(self: &Rc<Self>, n: usize) {
         let target = {
+            let space = self.space.get();
             let tabs = self.tabs.borrow();
-            let idx = if n == 9 { tabs.len().checked_sub(1) } else { Some(n - 1) };
-            idx.and_then(|i| tabs.get(i)).map(|t| t.id)
+            let here: Vec<&Tab> = tabs.iter().filter(|t| t.space == space).collect();
+            let idx = if n == 9 { here.len().checked_sub(1) } else { Some(n - 1) };
+            idx.and_then(|i| here.get(i)).map(|t| t.id)
         };
         if let Some(id) = target {
             self.select(id);
@@ -1192,6 +1274,205 @@ impl Browser {
         });
     }
 
+    // ---- spaces -----------------------------------------------------------
+
+    /// Only the tabs of the space in front are shown; the column takes its
+    /// wash of colour.
+    fn apply_space(&self) {
+        let current = self.space.get();
+        for t in self.tabs.borrow().iter() {
+            let here = t.space == current;
+            t.row.set_visible(here && !t.pinned);
+            if let Some(child) = t.tile.as_ref().and_then(|tile| tile.parent()) {
+                child.set_visible(here);
+            }
+        }
+        self.sync_pins();
+        let wash = self.spaces.borrow().iter().find(|s| s.id == current).map(|s| s.wash).unwrap_or(0);
+        for n in 0..space::WASHES {
+            self.column.remove_css_class(&format!("wash-{n}"));
+        }
+        self.column.add_css_class(&format!("wash-{wash}"));
+    }
+
+    fn switch_space(self: &Rc<Self>, id: u64) {
+        if id == self.space.get() || !self.spaces.borrow().iter().any(|s| s.id == id) {
+            return;
+        }
+        // Back to the tab that was in front there, or the first, or a new one.
+        let remembered = self.last_in_space.borrow().get(&id).copied();
+        let target = remembered
+            .filter(|t| self.tabs.borrow().iter().any(|x| x.id == *t && x.space == id))
+            .or_else(|| self.tabs.borrow().iter().find(|t| t.space == id).map(|t| t.id));
+        match target {
+            Some(tab) => self.select(tab),
+            None => {
+                self.space.set(id);
+                self.apply_space();
+                self.refresh_space_bar();
+                self.new_tab("");
+            }
+        }
+        self.touch();
+    }
+
+    /// The row of dots at the foot of the column, one per space.
+    fn refresh_space_bar(self: &Rc<Self>) {
+        if self.menu.parent().is_some_and(|p| p.is_ancestor(&self.space_bar)) {
+            self.menu.unparent();
+        }
+        while let Some(child) = self.space_bar.first_child() {
+            self.space_bar.remove(&child);
+        }
+        let current = self.space.get();
+        for sp in self.spaces.borrow().iter() {
+            let dot = gtk::Button::new();
+            dot.add_css_class("space-dot");
+            dot.set_valign(gtk::Align::Center);
+            dot.set_halign(gtk::Align::Center);
+            dot.add_css_class(&format!("wash-{}", sp.wash));
+            if sp.id == current {
+                dot.add_css_class("current");
+            }
+            dot.set_tooltip_text(Some(&sp.name));
+            let id = sp.id;
+            let this = Rc::downgrade(self);
+            dot.connect_clicked(move |_| {
+                if let Some(b) = this.upgrade() {
+                    b.switch_space(id);
+                }
+            });
+            let click = gtk::GestureClick::builder().button(3).build();
+            let this = Rc::downgrade(self);
+            let target = dot.clone();
+            click.connect_pressed(move |_, _, _, _| {
+                let Some(b) = this.upgrade() else { return };
+                b.menu_space.set(id);
+                let model = gio::Menu::new();
+                model.append(Some("Rename…"), Some("win.space-rename"));
+                if b.spaces.borrow().len() > 1 {
+                    model.append(Some("Delete space"), Some("win.space-delete"));
+                }
+                b.menu.set_menu_model(Some(&model));
+                if b.menu.parent().is_some() {
+                    b.menu.unparent();
+                }
+                b.menu.set_parent(&target);
+                b.menu.set_pointing_to(None);
+                b.menu.set_has_arrow(true);
+                b.menu.popup();
+            });
+            dot.add_controller(click);
+            self.space_bar.append(&dot);
+        }
+        let add = gtk::Button::from_icon_name("list-add-symbolic");
+        add.add_css_class("space-add");
+        add.set_valign(gtk::Align::Center);
+        add.set_tooltip_text(Some("New space"));
+        add.set_action_name(Some("win.new-space"));
+        self.space_bar.append(&add);
+    }
+
+    /// Asks for a line of text, and hands it on if one was given.
+    fn ask_name(&self, heading: &str, initial: &str, then: impl FnOnce(String) + 'static) {
+        let entry = gtk::Entry::builder().text(initial).activates_default(true).build();
+        let dialog = adw::AlertDialog::new(Some(heading), None);
+        dialog.add_response("cancel", "Cancel");
+        dialog.add_response("ok", "OK");
+        dialog.set_default_response(Some("ok"));
+        dialog.set_close_response("cancel");
+        dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
+        dialog.set_extra_child(Some(&entry));
+        let typed = entry.clone();
+        dialog.choose(Some(&self.window), gio::Cancellable::NONE, move |response| {
+            if response == "ok" {
+                then(typed.text().to_string());
+            }
+        });
+        entry.grab_focus();
+    }
+
+    fn new_space(self: &Rc<Self>) {
+        let this = Rc::downgrade(self);
+        self.ask_name("Name this space", "", move |raw| {
+            if let Some(b) = this.upgrade() {
+                b.add_space(&raw);
+            }
+        });
+    }
+
+    fn add_space(self: &Rc<Self>, raw: &str) {
+        let Some(name) = space::clean_name(raw) else { return };
+        let id = {
+            let mut spaces = self.spaces.borrow_mut();
+            let id = space::next_id(&spaces);
+            let wash = space::next_wash(&spaces);
+            spaces.push(Space { id, name, wash });
+            id
+        };
+        self.switch_space(id);
+        self.refresh_space_bar();
+        self.touch();
+    }
+
+    fn rename_space(self: &Rc<Self>, id: u64) {
+        let current = self.spaces.borrow().iter().find(|s| s.id == id).map(|s| s.name.clone());
+        let Some(current) = current else { return };
+        let this = Rc::downgrade(self);
+        self.ask_name("Rename space", &current, move |raw| {
+            let (Some(b), Some(name)) = (this.upgrade(), space::clean_name(&raw)) else { return };
+            if let Some(s) = b.spaces.borrow_mut().iter_mut().find(|s| s.id == id) {
+                s.name = name;
+            }
+            b.refresh_space_bar();
+            b.touch();
+        });
+    }
+
+    /// A space goes with its tabs. The last one can't go.
+    fn delete_space(self: &Rc<Self>, id: u64) {
+        let (count, name) = {
+            let spaces = self.spaces.borrow();
+            if spaces.len() < 2 {
+                return;
+            }
+            let Some(sp) = spaces.iter().find(|s| s.id == id) else { return };
+            (self.tabs.borrow().iter().filter(|t| t.space == id).count(), sp.name.clone())
+        };
+        let dialog = adw::AlertDialog::new(
+            Some(&format!("Delete “{name}”?")),
+            Some(&match count {
+                0 => "It has no tabs.".to_owned(),
+                1 => "Its one tab will be closed.".to_owned(),
+                n => format!("Its {n} tabs will be closed."),
+            }),
+        );
+        dialog.add_response("cancel", "Cancel");
+        dialog.add_response("delete", "Delete");
+        dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+        dialog.set_close_response("cancel");
+        let this = Rc::downgrade(self);
+        dialog.choose(Some(&self.window), gio::Cancellable::NONE, move |response| {
+            let Some(b) = this.upgrade() else { return };
+            if response != "delete" {
+                return;
+            }
+            let mine: Vec<u64> = b.tabs.borrow().iter().filter(|t| t.space == id).map(|t| t.id).collect();
+            // Out of it first, so closing its tabs never opens a blank one here.
+            let elsewhere = b.spaces.borrow().iter().find(|s| s.id != id).map(|s| s.id);
+            if let Some(other) = elsewhere {
+                b.switch_space(other);
+            }
+            for tab in mine {
+                b.close_tab(tab);
+            }
+            b.spaces.borrow_mut().retain(|s| s.id != id);
+            b.last_in_space.borrow_mut().remove(&id);
+            b.refresh_space_bar();
+            b.touch();
+        });
+    }
+
     // ---- the row: context menu and dragging --------------------------------
 
     fn wire_row(self: &Rc<Self>, row: &gtk::ListBoxRow, id: u64) {
@@ -1315,7 +1596,8 @@ impl Browser {
     /// The tile row shows when there is a tile; the live one is marked.
     fn sync_pins(&self) {
         let tabs = self.tabs.borrow();
-        self.pins.set_visible(tabs.iter().any(|t| t.pinned));
+        let space = self.space.get();
+        self.pins.set_visible(tabs.iter().any(|t| t.pinned && t.space == space));
         for t in tabs.iter() {
             if let Some(tile) = &t.tile {
                 if Some(t.id) == self.current.get() {

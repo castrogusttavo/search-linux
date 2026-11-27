@@ -2,36 +2,46 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::space::Space;
+
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 pub struct SavedTab {
     pub url: String,
     pub title: String,
     #[serde(default)]
     pub pinned: bool,
+    /// The space it belongs to; 0 in an older file, which means the first.
+    #[serde(default)]
+    pub space: u64,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 pub struct Session {
     pub tabs: Vec<SavedTab>,
     pub current: usize,
+    #[serde(default)]
+    pub spaces: Vec<Space>,
+    /// The space in front.
+    #[serde(default)]
+    pub space: u64,
 }
 
 impl Session {
     /// Tabs that hold nothing (a blank one) aren't kept; `current` is moved
     /// to follow the one that was in front.
-    pub fn from_tabs(tabs: &[(String, String, bool)], current: Option<usize>) -> Session {
+    pub fn from_tabs(tabs: &[(String, String, bool, u64)], current: Option<usize>) -> Session {
         let mut kept = Vec::new();
         let mut front = 0;
-        for (i, (url, title, pinned)) in tabs.iter().enumerate() {
+        for (i, (url, title, pinned, space)) in tabs.iter().enumerate() {
             if url.is_empty() {
                 continue;
             }
             if Some(i) == current {
                 front = kept.len();
             }
-            kept.push(SavedTab { url: url.clone(), title: title.clone(), pinned: *pinned });
+            kept.push(SavedTab { url: url.clone(), title: title.clone(), pinned: *pinned, space: *space });
         }
-        Session { tabs: kept, current: front }
+        Session { tabs: kept, current: front, spaces: Vec::new(), space: 0 }
     }
 }
 
@@ -39,8 +49,8 @@ impl Session {
 mod tests {
     use super::*;
 
-    fn t(url: &str) -> (String, String, bool) {
-        (url.to_owned(), format!("title of {url}"), false)
+    fn t(url: &str) -> (String, String, bool, u64) {
+        (url.to_owned(), format!("title of {url}"), false, 1)
     }
 
     #[test]
@@ -66,10 +76,12 @@ mod tests {
 
     #[test]
     fn pins_are_kept_and_an_old_file_without_them_still_loads() {
-        let s = Session::from_tabs(&[("a".into(), "A".into(), true)], Some(0));
+        let s = Session::from_tabs(&[("a".into(), "A".into(), true, 1)], Some(0));
         assert!(s.tabs[0].pinned);
         let old: Session = serde_json::from_str(r#"{"tabs":[{"url":"a","title":"A"}],"current":0}"#).unwrap();
         assert!(!old.tabs[0].pinned);
+        assert_eq!(old.tabs[0].space, 0, "an old file has no spaces: the first one");
+        assert!(old.spaces.is_empty());
     }
 
     #[test]
