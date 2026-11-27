@@ -199,7 +199,7 @@ jobs:
       - name: Checksums
         run: |
           cd artifacts
-          find . -mindepth 2 -type f && { echo "::error::a package artifact kept a folder structure"; exit 1; }
+          [ -z "$(find . -mindepth 2 -type f)" ] || { echo "::error::a package artifact kept a folder structure"; exit 1; }
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
       - name: Sign for the in-app updater and write latest.json
