@@ -189,8 +189,8 @@ impl Browser {
         }
         self.folded.set(true);
         settings::update(|s| s.folded = true);
-        // The lights are in the same place in the corner as in the column.
-        self.lights_to_corner();
+        // The lights stay at the head of the column: they go away with it, and
+        // come out with it. They are never loose over the page.
         self.paned.set_shrink_start_child(true);
         let from = self.paned.position() as f64;
         self.slide_column(from, 0.0, animated, |b| {
@@ -227,26 +227,7 @@ impl Browser {
         self.slide_column(0.0, metrics::SIDE as f64, animated, |b| {
             b.paned.set_shrink_start_child(false);
             b.column.set_size_request(metrics::SIDE_MIN, -1);
-            b.lights_to_column();
         });
-    }
-
-    // ---- the lights ------------------------------------------------------------
-    //
-    // The three lights are the window's own buttons. They live at the head of
-    // the column; with the column folded away they wait in the page's corner,
-    // and go back to the column while it is out.
-
-    fn lights_to_corner(&self) {
-        detach(&self.lights);
-        self.fold_lights.append(&self.lights);
-        self.fold_lights.set_visible(true);
-    }
-
-    fn lights_to_column(&self) {
-        detach(&self.lights);
-        self.handle.set_child(Some(&self.lights));
-        self.fold_lights.set_visible(false);
     }
 
     // ---- the column coming out over the page ---------------------------------
@@ -284,7 +265,6 @@ impl Browser {
             return;
         }
         self.peek_gen.set(self.peek_gen.get().wrapping_add(1));
-        self.lights_to_column();
         self.peek.set_reveal_child(true);
         self.fade_peek(1.0, 220);
     }
@@ -308,15 +288,6 @@ impl Browser {
             }
             b.peek.set_reveal_child(false);
             b.fade_peek(0.0, 200);
-            // Once it has slid away, the lights go back to the corner.
-            let again = Rc::downgrade(&b);
-            glib::timeout_add_local_once(Duration::from_millis(220), move || {
-                if let Some(b) = again.upgrade() {
-                    if b.folded.get() && !b.peek.reveals_child() {
-                        b.lights_to_corner();
-                    }
-                }
-            });
         });
     }
 }

@@ -617,6 +617,7 @@ impl Browser {
                 }
             });
         });
+        let keep = switch(s.keep_sign_ins, |on| settings::update(|s| s.keep_sign_ins = on));
         let mut paused = vec![];
         for site in s.shield_paused.clone() {
             let s2 = site.clone();
@@ -632,6 +633,7 @@ impl Browser {
         let mut out = vec![
             w(group(vec![
                 row("Block ads and trackers", "Stopped before the page loads, so there is nothing to draw.", Some(&shield)),
+                row("Keep sign-ins between sessions", "Sites you are signed in to stay so when the browser closes and opens again, as the tabs do. Sign-ins that would have ended when it closed are kept for two weeks.", Some(&keep)),
                 row("Site permissions", "Camera, microphone, location and notifications that sites were allowed or blocked.", Some(&permissions)),
                 row("History", "Places you have been, kept on this computer only.", Some(&clear)),
             ])),

@@ -127,8 +127,6 @@ pub struct Browser {
     folded: Cell<bool>,
     peek: gtk::Revealer,
     peek_zone: gtk::Box,
-    /// Where the three lights wait while the column is folded away.
-    fold_lights: gtk::Box,
     /// Bumped whenever the pointer comes back, so a pending hide knows to stand down.
     peek_gen: Cell<u32>,
     /// The fade of the column coming out, and the slide of the page making room.
@@ -385,16 +383,6 @@ impl Browser {
         peek_zone.set_visible(false);
         overlay.add_overlay(&peek_zone);
         overlay.add_overlay(&peek);
-        // The lights stay in the page's corner while the column is folded.
-        let fold_lights = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        fold_lights.set_halign(gtk::Align::Start);
-        fold_lights.set_valign(gtk::Align::Start);
-        // Where the lights are in the column, so they don't move when it folds.
-        fold_lights.set_margin_start(10);
-        fold_lights.set_margin_top(0);
-        fold_lights.add_css_class("fold-lights");
-        fold_lights.set_visible(false);
-        overlay.add_overlay(&fold_lights);
 
         // The strip across the top, for the other layout: pills for tabs, a
         // plus, and the controls that live at the foot of the column otherwise.
@@ -466,7 +454,6 @@ impl Browser {
             folded: Cell::new(false),
             peek,
             peek_zone,
-            fold_lights,
             peek_gen: Cell::new(0),
             peek_anim: RefCell::new(None),
             slide_anim: RefCell::new(None),
@@ -659,6 +646,14 @@ impl Browser {
 
     /// Saved a moment after anything changes, and when the window closes.
     fn wire_window(self: &Rc<Self>) {
+        // What a site signed you in with is kept once a minute, so a crash or a
+        // kill costs at most a minute of it.
+        glib::timeout_add_seconds_local(60, || {
+            if settings::get().keep_sign_ins {
+                crate::web::keep_session_cookies();
+            }
+            glib::ControlFlow::Continue
+        });
         let this = Rc::downgrade(self);
         glib::timeout_add_seconds_local(2, move || match this.upgrade() {
             Some(b) => {
@@ -675,6 +670,9 @@ impl Browser {
         });
         let this = Rc::downgrade(self);
         self.window.connect_close_request(move |_| {
+            if settings::get().keep_sign_ins {
+                crate::web::keep_session_cookies();
+            }
             if let Some(b) = this.upgrade() {
                 b.save_session();
                 store::save("history", &*b.history.borrow());
@@ -716,6 +714,7 @@ impl Browser {
                     }
                 }
                 "go" => this.navigate(&arg),
+                "keep-sessions" => crate::web::keep_session_cookies(),
                 // Dev: a tab (by its position) dropped on the page's left or right half.
                 "drop" => {
                     let (n, side) = arg.split_once(',').unwrap_or((arg.as_str(), "right"));
@@ -1501,7 +1500,10 @@ impl Browser {
             .settings(&frugal_settings());
         if let Some(opener) = related {
             builder = builder.related_view(opener);
-        } else if self.tabs.borrow().iter().any(|t| t.id == id && t.private) {
+        } else if !self.tabs.borrow().iter().any(|t| t.id == id && t.private) {
+            // An ordinary tab: the session that keeps its cookies and storage.
+            builder = builder.network_session(&crate::web::session());
+        } else {
             // Its own cookie jar; gone with the tab.
             let session = webkit6::NetworkSession::new_ephemeral();
             downloads::watch(&session, self.downloads.clone(), self.speaker(), self.download_done());
@@ -2672,7 +2674,8 @@ impl Browser {
     }
 
     fn wire_downloads(self: &Rc<Self>) {
-        if let Some(session) = webkit6::NetworkSession::default() {
+        {
+            let session = crate::web::session();
             downloads::watch(&session, self.downloads.clone(), self.speaker(), self.download_done());
         }
     }

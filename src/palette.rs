@@ -58,11 +58,16 @@ pub fn css(dim: bool) -> String {
 
     // One explicit rule per wash: GTK's CSS has no attribute selectors.
     let mut washes = String::new();
+    // The column's wash: the ground with a little of the colour in it, mixed here
+    // (GTK before 4.16, on Ubuntu 24.04 for one, can't read `color-mix()`).
+    let base: f32 = if dim { 28.0 } else { 255.0 };
+    let wash_of = |c: u8| (base * 0.91 + c as f32 * 0.09).round() as u8;
     for (n, (r, g, b)) in TINTS.iter().enumerate() {
         let n = n + 1;
+        let (mr, mg, mb) = (wash_of(*r), wash_of(*g), wash_of(*b));
         washes.push_str(&format!(
             ".space-dot.wash-{n} {{ background-color: rgb({r},{g},{b}); }}\n\
-             .column.wash-{n} {{ background-color: color-mix(in srgb, {ground} 91%, rgb({r},{g},{b})); }}\n"
+             .column.wash-{n} {{ background-color: rgb({mr},{mg},{mb}); }}\n"
         ));
     }
 
@@ -366,7 +371,6 @@ list.settings-rail, list.settings-rail > row {{ background: none; }}
 
 /* ---- the folded column, out over the page ------------------------------- */
 
-.fold-lights .lights {{ margin: 14px 0 0 0; }}
 .column.floating {{
   border: 1px solid {hairline};
   border-radius: 14px;

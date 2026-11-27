@@ -121,6 +121,9 @@ pub struct Settings {
     /// Fill a login by itself when the vault is open and the site has one
     /// account saved. With several, they are offered, never guessed.
     pub autofill: bool,
+    /// Sign-ins that would end when the browser closes are kept, since the tabs
+    /// that come back are expected to be signed in.
+    pub keep_sign_ins: bool,
     /// A LibreTranslate-compatible server for translating pages. Empty until
     /// one is chosen: until then nothing is ever sent anywhere.
     pub translate_url: String,
@@ -147,6 +150,7 @@ impl Default for Settings {
             shield_paused: Vec::new(),
             awake: Vec::new(),
             autofill: true,
+            keep_sign_ins: true,
             translate_url: String::new(),
             translate_to: String::new(),
             translate_consent: String::new(),
@@ -251,6 +255,13 @@ mod tests {
     }
 
     #[test]
+    fn sign_ins_are_kept_unless_turned_off() {
+        assert!(Settings::default().keep_sign_ins);
+        let old: Settings = serde_json::from_str(r#"{"shield":true}"#).unwrap();
+        assert!(old.keep_sign_ins, "a file from before the setting gets the default");
+    }
+
+    #[test]
     fn autofill_is_on_unless_turned_off() {
         assert!(Settings::default().autofill);
         let old: Settings = serde_json::from_str(r#"{"shield":true}"#).unwrap();
@@ -276,6 +287,7 @@ mod tests {
             shield_paused: vec!["a.com".into()],
             awake: vec!["b.com".into()],
             autofill: false,
+            keep_sign_ins: false,
             translate_url: "http://localhost:5000".into(),
             translate_to: "pt".into(),
             translate_consent: String::new(),

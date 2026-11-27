@@ -22,7 +22,19 @@ A sidebar that moves like a browser's, and packages for the Linux you use.
   Zen and Helium.
 
 **Fixed**
+- **Sign-ins were lost every time the browser closed.** WebKit keeps cookies
+  only while the program runs unless told where to put them, and nothing did.
+  Pages now load in a session of their own, its cookies in a database in the
+  data folder, so signing in to a site lasts. Sign-ins that would have ended
+  when the browser closed (cookies with no end date) are kept for two weeks, as
+  the tabs that come back are expected to be signed in; Settings › Privacy turns
+  that off. Private tabs keep nothing, as before.
+- The three window lights stay in the column (or the top bar) and go away with
+  it: with the column folded they no longer sit over the page.
 - The close button of a tab in a pair couldn't be clicked.
+- The column's tint of colour for a space didn't show on GTK before 4.16 (Ubuntu
+  24.04's); it is mixed in the program now.
+- Arch: the package failed to link (makepkg's LTO against the SQLite built in).
 
 ## 0.0.6
 

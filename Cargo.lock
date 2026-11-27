@@ -1223,6 +1223,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "soup3",
  "ureq",
  "url",
  "webkit6",

@@ -14,6 +14,7 @@ mod shield;
 mod store;
 mod translate;
 mod vault;
+mod web;
 mod whatsnew;
 mod wall;
 

@@ -25,6 +25,14 @@ cargo run                 # development
 ./install.sh              # release build, installed under ~/.local
 ```
 
+## Packages
+
+Each release has `.deb` (Ubuntu 24.04+, Debian 13), `.rpm` (Fedora), an Arch
+package, a tarball and an AppImage, with `SHA256SUMS`. The `.deb`, `.rpm`, Arch
+and tarball keep WebKit's process sandbox; the **AppImage runs without it**
+(WebKit's sandbox can't see an AppImage's files), so prefer the others where you
+can. Building is `./install.sh`.
+
 ## Keyboard
 
 `Ctrl` is the original's `⌘`, and `Alt` its `⌥`.

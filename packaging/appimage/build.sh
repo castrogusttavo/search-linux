@@ -7,8 +7,12 @@
 # path baked into it (/usr/lib/<triplet>/webkitgtk-6.0), which doesn't exist
 # inside an AppImage. So the helpers are bundled, and the library has "/usr"
 # replaced, in place, by "././" (same length), which makes that path relative to
-# the current directory; AppRun then starts the program from AppDir/usr. The
-# sandbox helpers (bwrap, xdg-dbus-proxy) and GStreamer are bundled too.
+# the current directory; AppRun then starts the program from AppDir/usr.
+#
+# WebKit's own process sandbox (bubblewrap) can't work from here: it starts the
+# helpers from inside a mount namespace that doesn't have the AppImage's files.
+# So the AppImage runs with that sandbox off. It is the one package that does;
+# the .deb, the .rpm and the Arch package keep it. See the README.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 root="$PWD"
@@ -41,9 +45,6 @@ install -Dm644 "$root/packaging/app.searchlinux.Search.metainfo.xml" "$appdir/us
 webkit="/usr/lib/$triplet/webkitgtk-6.0"
 mkdir -p "$libdir/webkitgtk-6.0"
 cp -a "$webkit"/. "$libdir/webkitgtk-6.0/"
-for helper in bwrap xdg-dbus-proxy; do
-  cp -a "$(command -v $helper)" "$appdir/usr/bin/"
-done
 # TLS: without glib-networking https doesn't work.
 mkdir -p "$appdir/usr/lib/gio/modules"
 cp -a "/usr/lib/$triplet/gio/modules/." "$appdir/usr/lib/gio/modules/" 2>/dev/null || true
@@ -56,7 +57,7 @@ args=(--appdir "$appdir"
   --desktop-file "$appdir/usr/share/applications/app.searchlinux.Search.desktop"
   --icon-file "$appdir/usr/share/icons/hicolor/scalable/apps/app.searchlinux.Search.svg"
   --plugin gtk --plugin gstreamer)
-for bin in "$libdir"/webkitgtk-6.0/WebKit*Process "$appdir/usr/bin/bwrap" "$appdir/usr/bin/xdg-dbus-proxy"; do
+for bin in "$libdir"/webkitgtk-6.0/WebKit*Process; do
   [ -e "$bin" ] && args+=(--executable "$bin")
 done
 for lib in "$libdir"/webkitgtk-6.0/injected-bundle/*.so "$appdir"/usr/lib/gio/modules/*.so; do
@@ -76,7 +77,9 @@ done
 # ---- start-up -------------------------------------------------------------------------
 cat > "$appdir/apprun-hooks/search-webkit.sh" <<'HOOK'
 #!/bin/sh
-# WebKit's helpers are found relative to the current directory (see build.sh).
+# WebKit's helpers are found relative to the current directory (see build.sh),
+# and its sandbox can't see the AppImage's files, so it is off in this package.
+export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
 export GIO_EXTRA_MODULES="$APPDIR/usr/lib/gio/modules${GIO_EXTRA_MODULES:+:$GIO_EXTRA_MODULES}"
 export PATH="$APPDIR/usr/bin:$PATH"
 cd "$APPDIR/usr"
