@@ -13,7 +13,10 @@ use std::time::Duration;
 use gtk::glib;
 use serde_json::{json, Value};
 use webkit6::prelude::*;
-use webkit6::{UserContentFilter, UserContentFilterStore, UserContentManager};
+use webkit6::{
+    UserContentFilter, UserContentFilterStore, UserContentInjectedFrames, UserContentManager, UserScript,
+    UserScriptInjectionTime,
+};
 
 /// Third parties whose only job is to watch or to sell. First-party requests
 /// are untouched: a site's own scripts are the site.
@@ -68,6 +71,101 @@ const REDDIT: &[&str] = &[
     "shreddit-dynamic-ad-link", "comment-tree-ad", ".promotedlink",
 ];
 
+// ---- YouTube -----------------------------------------------------------
+//
+// YouTube doesn't fetch its ads from someone else's server: it announces them
+// in the player's own data and plays them from the same servers as the video.
+// A rule list can't stop that, so on YouTube's own hosts a small script takes
+// the ad schedule out of that data before the player reads it, and a second
+// one, out of the page's reach, mutes and speeds up an ad that plays anyway.
+// Ported from the original (YouTubeAds.swift).
+
+const YT_HOSTS: &[&str] = &[
+    "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
+    "youtube-nocookie.com", "www.youtube-nocookie.com",
+];
+
+/// Where YouTube's player reports ads and fetches them, never the video.
+const YT_PATHS: &[&str] = &[
+    "/api/stats/ads", "/pagead/", "/ptracking", "/get_midroll_info",
+    "/youtubei/v1/player/ad_break", "/pcs/activeview",
+];
+
+/// The requests the page script answers itself, so YouTube's blocker test sees
+/// no failure: Google's ad id and the ad reports.
+const YT_STAND_IN: &str = r#"/^https?:\/\/(?:googleads\.g\.doubleclick\.net\/pagead\/id|(?:[^\/]+\.)?youtube\.com(?:\/api\/stats\/ads|\/pagead\/|\/ptracking|\/api\/stats\/qoe\?.*adformat=))/"#;
+
+const YT_PAGE_JS: &str = include_str!("js/youtube_page.js");
+const YT_SKIPPER_JS: &str = include_str!("js/youtube_skipper.js");
+/// The world the skipper runs in: the page can't see it.
+const YT_WORLD: &str = "search-youtube";
+
+/// The hosts the scripts work on. Tests can add a local stand-in
+/// (`SEARCH_TEST_YT_HOSTS=localhost`), so a fixture page can be checked
+/// without YouTube.
+fn yt_hosts() -> Vec<String> {
+    let mut hosts: Vec<String> = YT_HOSTS.iter().map(|h| (*h).to_owned()).collect();
+    if let Ok(extra) = std::env::var("SEARCH_TEST_YT_HOSTS") {
+        hosts.extend(extra.split(',').map(str::to_owned));
+    }
+    hosts
+}
+
+fn yt_filter(path: &str) -> String {
+    format!("^https?://([^/]+\\.)?youtube\\.com{}", path.replace('.', "\\."))
+}
+
+fn youtube_rules() -> Vec<Value> {
+    let mut rules: Vec<Value> = YT_PATHS
+        .iter()
+        .map(|p| json!({ "trigger": { "url-filter": yt_filter(p) }, "action": { "type": "block" } }))
+        .collect();
+    // The player's quality reports for an ad, never the video's own.
+    rules.push(json!({
+        "trigger": { "url-filter": "^https?://([^/]+\\.)?youtube\\.com/api/stats/qoe\\?.*adformat=" },
+        "action": { "type": "block" },
+    }));
+    // Google's own ad paths and the video ads SDK, only from YouTube's pages:
+    // other sites' players may need the SDK to play at all.
+    let youtube = ["*youtube.com", "*youtube-nocookie.com"];
+    for filter in ["^https?://([^/]+\\.)?google\\.com/pagead/", "^https?://imasdk\\.googleapis\\.com/"] {
+        rules.push(json!({
+            "trigger": { "url-filter": filter, "if-domain": youtube },
+            "action": { "type": "block" },
+        }));
+    }
+    // YouTube's own blocker test, a one-line script that sets google_ad_status:
+    // let through on YouTube's pages only.
+    rules.push(json!({
+        "trigger": { "url-filter": "^https?://static\\.doubleclick\\.net/instream/ad_status\\.js", "if-domain": youtube },
+        "action": { "type": "ignore-previous-rules" },
+    }));
+    rules
+}
+
+/// The two scripts for a page's content manager.
+pub fn youtube_scripts() -> Vec<UserScript> {
+    let hosts = serde_json::to_string(&yt_hosts()).unwrap_or_else(|_| "[]".to_owned());
+    let page = YT_PAGE_JS.replace("__HOSTS__", &hosts).replace("__STAND_IN__", YT_STAND_IN);
+    let skipper = YT_SKIPPER_JS.replace("__HOSTS__", &hosts);
+    let allow = ["*://*.youtube.com/*", "*://youtube.com/*", "*://*.youtube-nocookie.com/*"];
+    // A test stand-in host has to be let in too.
+    let extra: Vec<String> = yt_hosts().iter().skip(YT_HOSTS.len()).map(|h| format!("*://{h}/*")).collect();
+    let mut allow: Vec<&str> = allow.to_vec();
+    allow.extend(extra.iter().map(String::as_str));
+    vec![
+        UserScript::new(&page, UserContentInjectedFrames::AllFrames, UserScriptInjectionTime::Start, &allow, &[]),
+        UserScript::for_world(
+            &skipper,
+            UserContentInjectedFrames::AllFrames,
+            UserScriptInjectionTime::Start,
+            YT_WORLD,
+            &allow,
+            &[],
+        ),
+    ]
+}
+
 /// Matches a host and its subdomains, with the port or slash that ends a
 /// canonical URL's host.
 fn network_filter(domain: &str) -> String {
@@ -84,6 +182,7 @@ fn rules() -> Value {
             })
         })
         .collect();
+    rules.extend(youtube_rules());
     rules.push(json!({
         "trigger": { "url-filter": ".*" },
         "action": { "type": "css-display-none", "selector": SLOTS.join(", ") },
@@ -209,8 +308,12 @@ impl Shield {
     pub fn apply(&self, managers: &[UserContentManager], on: bool) {
         for manager in managers {
             manager.remove_all_filters();
+            manager.remove_all_scripts();
             if on {
                 self.protect(manager);
+                for script in youtube_scripts() {
+                    manager.add_script(&script);
+                }
             }
         }
     }
@@ -262,11 +365,30 @@ mod tests {
     fn rules_have_trigger_and_action_and_the_expected_count() {
         let rules = rules();
         let rules = rules.as_array().unwrap();
-        assert_eq!(rules.len(), UNWANTED.len() + 1 + SLOTS_BY_SITE.len() + 1);
+        assert_eq!(rules.len(), UNWANTED.len() + youtube_rules().len() + 1 + SLOTS_BY_SITE.len() + 1);
         for r in rules {
             assert!(r["trigger"]["url-filter"].is_string());
             assert!(r["action"]["type"].is_string());
         }
+    }
+
+    #[test]
+    fn youtube_patterns_compile_and_stay_on_youtube() {
+        for p in YT_PATHS {
+            regex::Regex::new(&yt_filter(p)).unwrap();
+        }
+        let re = regex::Regex::new(&yt_filter("/api/stats/ads")).unwrap();
+        assert!(re.is_match("https://www.youtube.com/api/stats/ads?x=1"));
+        assert!(!re.is_match("https://notyoutube.com/api/stats/ads"));
+        assert!(!re.is_match("https://example.com/youtube.com/api/stats/ads"));
+    }
+
+    #[test]
+    fn youtube_scripts_have_their_placeholders_and_no_stray_ones() {
+        assert!(YT_PAGE_JS.contains("__HOSTS__") && YT_PAGE_JS.contains("__STAND_IN__"));
+        assert!(YT_SKIPPER_JS.contains("__HOSTS__"));
+        let page = YT_PAGE_JS.replace("__HOSTS__", "[]").replace("__STAND_IN__", YT_STAND_IN);
+        assert!(!page.contains("__"), "an unfilled placeholder is left");
     }
 
     #[test]

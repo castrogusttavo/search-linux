@@ -1028,6 +1028,11 @@ impl Browser {
         // that it breaks without touching the others.
         let content = webkit6::UserContentManager::new();
         shield::shared().protect(&content);
+        if settings::get().shield {
+            for script in shield::youtube_scripts() {
+                content.add_script(&script);
+            }
+        }
         self.hide_things_on(&content);
         content.register_script_message_handler("curtain", Some(PICKER_WORLD));
         content.connect_script_message_received(Some("curtain"), {
