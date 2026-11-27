@@ -7,6 +7,7 @@
 
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
 use gtk::glib;
@@ -45,4 +46,37 @@ pub fn save<T: Serialize>(name: &str, value: &T) {
         eprintln!("store: couldn't write {name}: {e}");
         let _ = fs::remove_file(&temp);
     }
+}
+
+fn bytes_path(name: &str) -> PathBuf {
+    dir().join(name)
+}
+
+pub fn read_bytes(name: &str) -> Option<Vec<u8>> {
+    fs::read(bytes_path(name)).ok()
+}
+
+pub fn exists(name: &str) -> bool {
+    bytes_path(name).is_file()
+}
+
+/// For things only the user may read: created with mode 0600, written whole
+/// and renamed into place, so a crash never leaves half a file.
+pub fn write_private(name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let target = bytes_path(name);
+    let temp = target.with_extension("tmp");
+    // The mode only applies to a file being made: never inherit an old one's.
+    let _ = fs::remove_file(&temp);
+    let result = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&temp)
+        .and_then(|mut f| f.write_all(bytes).and_then(|_| f.sync_all()))
+        .and_then(|_| fs::rename(&temp, &target));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }

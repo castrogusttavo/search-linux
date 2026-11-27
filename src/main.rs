@@ -10,6 +10,7 @@ mod session;
 mod space;
 mod shield;
 mod store;
+mod vault;
 
 use std::rc::Rc;
 

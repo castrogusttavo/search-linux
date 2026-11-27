@@ -21,12 +21,14 @@ use crate::curtain::{self, Curtain};
 use crate::history::History;
 use crate::session::{Session, TabState};
 use crate::space::{self, Space};
+use crate::vault::Vault;
 use crate::settings;
 use crate::{omnibox, palette::metrics, shield, store};
 
 mod downloads;
 mod find;
 mod items;
+mod passwords;
 mod preferences;
 pub use preferences::apply_look;
 use find::FindBar;
@@ -103,6 +105,12 @@ pub struct Browser {
     menu_space: Cell<u64>,
     /// The two-page areas of split tabs, by pair.
     panes: RefCell<HashMap<String, gtk::Paned>>,
+    /// Open only while in use: locks itself, and wipes its key.
+    vault: RefCell<Option<Vault>>,
+    vault_used: Cell<Instant>,
+    vault_busy: Cell<bool>,
+    fill_box: gtk::Box,
+    fill_list: Rc<ItemList>,
     /// The tab last in front in each space, to come back to.
     last_in_space: RefCell<HashMap<u64, u64>>,
     offers: Rc<ItemList>,
@@ -240,6 +248,17 @@ impl Browser {
         overlay.add_overlay(&field);
         let panel = Panel::new();
         overlay.add_overlay(&panel.root);
+        // The accounts for a site, over the page, under a password field in use.
+        let fill_list = ItemList::new();
+        let fill_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        fill_box.add_css_class("offers");
+        fill_box.append(&fill_list.root);
+        fill_box.set_halign(gtk::Align::Center);
+        fill_box.set_valign(gtk::Align::Start);
+        fill_box.set_margin_top(14);
+        fill_box.set_width_request(340);
+        fill_box.set_visible(false);
+        overlay.add_overlay(&fill_box);
         let find = FindBar::new();
         overlay.add_overlay(&find.root);
 
@@ -293,6 +312,11 @@ impl Browser {
             space_bar,
             menu_space: Cell::new(0),
             panes: RefCell::new(HashMap::new()),
+            vault: RefCell::new(None),
+            vault_used: Cell::new(Instant::now()),
+            vault_busy: Cell::new(false),
+            fill_box,
+            fill_list,
             last_in_space: RefCell::new(HashMap::new()),
             offers,
             offers_box,
@@ -306,6 +330,7 @@ impl Browser {
         browser.refresh_space_bar();
         browser.apply_space();
         browser.wire_offers();
+        browser.wire_fill();
         browser.wire_downloads();
         browser.wire_window();
         browser
@@ -422,6 +447,7 @@ impl Browser {
                 if b.dirty.get() {
                     b.save_session();
                 }
+                b.vault_idle();
                 if b.history_dirty.replace(false) {
                     store::save("history", &*b.history.borrow());
                 }
@@ -472,6 +498,16 @@ impl Browser {
                     }
                 }
                 "go" => this.navigate(&arg),
+                // Dev: keep a sign-in as if its toast's Save had been pressed
+                // (`host|user|password`), and pick an account to fill.
+                "vault-save" => {
+                    let mut p = arg.splitn(3, '|').map(str::to_owned);
+                    if let (Some(h), Some(u), Some(pw)) = (p.next(), p.next(), p.next()) {
+                        this.with_vault(Box::new(move |b| b.keep(&h, &u, &pw)));
+                    }
+                }
+                "fill" => this.pick_account(&arg),
+                "passwords" => this.open_passwords(),
                 "space" => this.add_space(&arg),
                 "goto-space" => {
                     if let Ok(n) = arg.parse::<usize>() {
@@ -628,6 +664,7 @@ impl Browser {
                 return;
             }
             b.offers_box.set_visible(false);
+            b.hide_fill();
             if b.asking.replace(false) {
                 b.sync_field();
                 if let Some(v) = b.current_view() {
@@ -706,6 +743,9 @@ impl Browser {
         add("new-space", &["<Ctrl><Alt>S"], Rc::new(|b| b.new_space()));
         add("space-rename", &[], Rc::new(|b| b.rename_space(b.menu_space.get())));
         add("space-delete", &[], Rc::new(|b| b.delete_space(b.menu_space.get())));
+        add("passwords", &["<Ctrl><Alt>L"], Rc::new(|b| b.open_passwords()));
+        add("vault-lock", &[], Rc::new(|b| b.lock_vault(true)));
+        add("vault-change", &[], Rc::new(|b| b.change_master()));
         add("split", &["<Ctrl><Alt>N"], Rc::new(|b| b.split_current()));
         add("pane-other", &["<Ctrl><Alt>Left", "<Ctrl><Alt>Right"], Rc::new(|b| {
             let partner = b.current.get().and_then(|id| b.partner_of(id));
@@ -1083,6 +1123,23 @@ impl Browser {
             }
         }
         self.hide_things_on(&content);
+        content.register_script_message_handler("vault", Some(passwords::VAULT_WORLD));
+        content.connect_script_message_received(Some("vault"), {
+            let weak = Rc::downgrade(self);
+            move |_, value| {
+                if let Some(b) = weak.upgrade() {
+                    b.vault_message(id, &value.to_str());
+                }
+            }
+        });
+        content.add_script(&webkit6::UserScript::for_world(
+            passwords::VAULT_JS,
+            webkit6::UserContentInjectedFrames::TopFrame,
+            webkit6::UserScriptInjectionTime::End,
+            passwords::VAULT_WORLD,
+            &[],
+            &[],
+        ));
         content.register_script_message_handler("curtain", Some(PICKER_WORLD));
         content.connect_script_message_received(Some("curtain"), {
             let weak = Rc::downgrade(self);

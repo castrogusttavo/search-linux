@@ -56,6 +56,29 @@ pub fn show(parent: &adw::ApplicationWindow, on_shield: impl Fn(bool) + 'static)
         on_shield(row.is_active());
     });
 
+    // Passwords: the vault is asked for when it is first needed; these two
+    // are the only things to do with it from here.
+    let lock = adw::ActionRow::builder()
+        .title("Lock passwords now")
+        .subtitle("They also lock themselves after fifteen minutes unused")
+        .activatable(true)
+        .build();
+    let window = parent.clone();
+    lock.connect_activated(move |_| {
+        let _ = gtk::prelude::WidgetExt::activate_action(&window, "win.vault-lock", None);
+    });
+    let change = adw::ActionRow::builder()
+        .title("Change master password…")
+        .activatable(true)
+        .build();
+    let window = parent.clone();
+    change.connect_activated(move |_| {
+        let _ = gtk::prelude::WidgetExt::activate_action(&window, "win.vault-change", None);
+    });
+    let passwords = adw::PreferencesGroup::builder().title("Passwords").build();
+    passwords.add(&lock);
+    passwords.add(&change);
+
     let appearance = adw::PreferencesGroup::builder().title("Appearance").build();
     appearance.add(&look);
     let tabs = adw::PreferencesGroup::builder().title("Tabs").build();
@@ -67,6 +90,7 @@ pub fn show(parent: &adw::ApplicationWindow, on_shield: impl Fn(bool) + 'static)
     page.add(&appearance);
     page.add(&tabs);
     page.add(&privacy);
+    page.add(&passwords);
 
     let window = adw::PreferencesWindow::builder()
         .title("Settings")

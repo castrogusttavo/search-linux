@@ -92,8 +92,8 @@ impl ItemList {
 /// way to produce the items for what is typed and what to do with the one
 /// picked.
 /// Produces the items for what is typed; and what to do with the one picked.
-type Provider = Rc<dyn Fn(&str) -> Vec<Item>>;
-type Pick = Rc<dyn Fn(&str)>;
+pub type Provider = Rc<dyn Fn(&str) -> Vec<Item>>;
+pub type Pick = Rc<dyn Fn(&str)>;
 
 pub struct Panel {
     pub root: gtk::Box,
@@ -101,6 +101,8 @@ pub struct Panel {
     list: Rc<ItemList>,
     provider: RefCell<Option<Provider>>,
     pick: RefCell<Option<Pick>>,
+    /// What the Delete key does to the row it is on, if anything.
+    remove: RefCell<Option<Pick>>,
 }
 
 impl Panel {
@@ -135,6 +137,7 @@ impl Panel {
             list,
             provider: RefCell::new(None),
             pick: RefCell::new(None),
+            remove: RefCell::new(None),
         });
 
         let this = Rc::downgrade(&panel);
@@ -167,6 +170,14 @@ impl Panel {
             match key {
                 gtk::gdk::Key::Down => p.list.move_selection(1),
                 gtk::gdk::Key::Up => p.list.move_selection(-1),
+                gtk::gdk::Key::Delete => {
+                    let remove = p.remove.borrow().clone();
+                    let (Some(remove), Some(key)) = (remove, p.list.selected_key()) else {
+                        return glib::Propagation::Proceed;
+                    };
+                    remove(&key);
+                    p.refresh();
+                }
                 _ => return glib::Propagation::Proceed,
             }
             glib::Propagation::Stop
@@ -194,10 +205,17 @@ impl Panel {
         self.entry.grab_focus();
     }
 
+    /// Like `open`, with Delete on a row taking it away.
+    pub fn open_deletable(&self, placeholder: &str, provider: Provider, pick: Pick, remove: Pick) {
+        *self.remove.borrow_mut() = Some(remove);
+        self.open(placeholder, provider, pick);
+    }
+
     pub fn close(&self) {
         self.root.set_visible(false);
         self.provider.borrow_mut().take();
         self.pick.borrow_mut().take();
+        self.remove.borrow_mut().take();
     }
 
     fn refresh(&self) {
