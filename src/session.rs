@@ -13,6 +13,9 @@ pub struct SavedTab {
     /// The space it belongs to; 0 in an older file, which means the first.
     #[serde(default)]
     pub space: u64,
+    /// The other tab of its split pair: a position in `Session::tabs`.
+    #[serde(default)]
+    pub partner: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
@@ -26,22 +29,38 @@ pub struct Session {
     pub space: u64,
 }
 
+/// What `from_tabs` needs to know of an open tab.
+pub struct TabState {
+    pub url: String,
+    pub title: String,
+    pub pinned: bool,
+    pub space: u64,
+    /// The other tab of its split pair, as a position in the same list.
+    pub partner: Option<usize>,
+}
+
 impl Session {
-    /// Tabs that hold nothing (a blank one) aren't kept; `current` is moved
-    /// to follow the one that was in front.
-    pub fn from_tabs(tabs: &[(String, String, bool, u64)], current: Option<usize>) -> Session {
-        let mut kept = Vec::new();
-        let mut front = 0;
-        for (i, (url, title, pinned, space)) in tabs.iter().enumerate() {
-            if url.is_empty() {
-                continue;
-            }
-            if Some(i) == current {
-                front = kept.len();
-            }
-            kept.push(SavedTab { url: url.clone(), title: title.clone(), pinned: *pinned, space: *space });
+    /// Tabs that hold nothing (a blank one) aren't kept; `current` and the
+    /// partners are moved to follow the tabs they pointed at.
+    pub fn from_tabs(tabs: &[TabState], current: Option<usize>) -> Session {
+        let mut at: Vec<Option<usize>> = Vec::with_capacity(tabs.len());
+        let mut kept = 0;
+        for t in tabs {
+            at.push(if t.url.is_empty() { None } else { kept += 1; Some(kept - 1) });
         }
-        Session { tabs: kept, current: front, spaces: Vec::new(), space: 0 }
+        let front = current.and_then(|c| at.get(c).copied().flatten()).unwrap_or(0);
+        let saved = tabs
+            .iter()
+            .filter(|t| !t.url.is_empty())
+            .map(|t| SavedTab {
+                url: t.url.clone(),
+                title: t.title.clone(),
+                pinned: t.pinned,
+                space: t.space,
+                partner: t.partner.and_then(|p| at.get(p).copied().flatten()),
+            })
+            .collect();
+        Session { tabs: saved, current: front, spaces: Vec::new(), space: 0 }
     }
 }
 
@@ -49,8 +68,8 @@ impl Session {
 mod tests {
     use super::*;
 
-    fn t(url: &str) -> (String, String, bool, u64) {
-        (url.to_owned(), format!("title of {url}"), false, 1)
+    fn t(url: &str) -> TabState {
+        TabState { url: url.to_owned(), title: format!("title of {url}"), pinned: false, space: 1, partner: None }
     }
 
     #[test]
@@ -68,6 +87,23 @@ mod tests {
     }
 
     #[test]
+    fn partners_follow_their_tabs_past_dropped_ones() {
+        let mut tabs = vec![t("a"), t(""), t("b"), t("c")];
+        tabs[2].partner = Some(3);
+        tabs[3].partner = Some(2);
+        let s = Session::from_tabs(&tabs, None);
+        assert_eq!(s.tabs[1].partner, Some(2));
+        assert_eq!(s.tabs[2].partner, Some(1));
+    }
+
+    #[test]
+    fn a_partner_that_was_dropped_is_no_partner() {
+        let mut tabs = vec![t("a"), t("")];
+        tabs[0].partner = Some(1);
+        assert_eq!(Session::from_tabs(&tabs, None).tabs[0].partner, None);
+    }
+
+    #[test]
     fn round_trips_through_json() {
         let s = Session::from_tabs(&[t("a"), t("b")], Some(1));
         let back: Session = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
@@ -76,11 +112,14 @@ mod tests {
 
     #[test]
     fn pins_are_kept_and_an_old_file_without_them_still_loads() {
-        let s = Session::from_tabs(&[("a".into(), "A".into(), true, 1)], Some(0));
+        let mut one = t("a");
+        one.pinned = true;
+        let s = Session::from_tabs(&[one], Some(0));
         assert!(s.tabs[0].pinned);
         let old: Session = serde_json::from_str(r#"{"tabs":[{"url":"a","title":"A"}],"current":0}"#).unwrap();
         assert!(!old.tabs[0].pinned);
         assert_eq!(old.tabs[0].space, 0, "an old file has no spaces: the first one");
+        assert_eq!(old.tabs[0].partner, None);
         assert!(old.spaces.is_empty());
     }
 

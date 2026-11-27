@@ -48,6 +48,7 @@ pub fn css(dim: bool) -> String {
     let hover = shade(0.035, 0.045, dim);
     let muted = shade(0.45, 0.5281, dim);
     let faint = shade(0.17, 0.236, dim);
+    let ink_soft = shade(0.35, 0.35, dim);
     let tile = shade(0.0347, 0.0402, dim);
     let pin_live = shade(0.10, 0.112, dim);
     let glow = if dim { "rgba(0,0,0,0.35)" } else { "rgba(0,0,0,0.06)" };
@@ -182,6 +183,11 @@ entry.field-entry:focus-within {{
   font-size: 13px;
 }}
 entry.field-entry > text {{ min-height: 22px; }}
+
+/* ---- split view ------------------------------------------------------- */
+
+.pair > separator {{ min-width: 1px; background-color: {hairline}; background-image: none; }}
+.pane-live {{ outline: 1px solid {ink_soft}; outline-offset: -1px; }}
 
 /* ---- spaces ----------------------------------------------------------- */
 

@@ -33,6 +33,7 @@ cargo run                 # development
 |---|---|
 | `Ctrl+L` address · `Ctrl+K` switch tab · `Ctrl+T` new · `Ctrl+W` close · `Ctrl+Shift+T` reopen | `Ctrl+[` `Ctrl+]` or `Alt+←` `Alt+→` back, forward |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` next, previous tab · `Ctrl+1`–`9` jump | `Ctrl+S` fold the column · `F11` full screen |
+| `Alt+1`–`9` go to a space · `Ctrl+Alt+S` new space | `Ctrl+Alt+N` split view · `Ctrl+Alt+←` `→` other page |
 | `Ctrl+Shift+B` bookmark · `Ctrl+Alt+B` bookmarks | `Ctrl+Y` history · `Ctrl+Shift+J` downloads |
 | `Ctrl+Shift+R` reading mode · `Ctrl+F` find | `Ctrl+Shift+H` hide something · `Ctrl+Shift+U` what is hidden |
 | `Ctrl+D` duplicate · `Ctrl+Shift+C` copy address · `Ctrl+Shift+V` paste and go | `Ctrl+Shift+P` pin · `Ctrl+Shift+N` private tab · `Ctrl+,` settings |

@@ -19,7 +19,7 @@ use crate::pressure::{self, Pressure};
 use crate::bookmarks::Bookmarks;
 use crate::curtain::{self, Curtain};
 use crate::history::History;
-use crate::session::Session;
+use crate::session::{Session, TabState};
 use crate::space::{self, Space};
 use crate::settings;
 use crate::{omnibox, palette::metrics, shield, store};
@@ -44,6 +44,8 @@ struct Tab {
     title: String,
     /// Its own cookie jar, no history, nothing kept when it closes.
     private: bool,
+    /// The other tab of its split pair: both pages show side by side.
+    partner: Option<u64>,
     /// The space it is in.
     space: u64,
     /// A page has been shown in it. A tab that only ever produced a download
@@ -99,6 +101,8 @@ pub struct Browser {
     space: Cell<u64>,
     space_bar: gtk::Box,
     menu_space: Cell<u64>,
+    /// The two-page areas of split tabs, by pair.
+    panes: RefCell<HashMap<String, gtk::Paned>>,
     /// The tab last in front in each space, to come back to.
     last_in_space: RefCell<HashMap<u64, u64>>,
     offers: Rc<ItemList>,
@@ -288,6 +292,7 @@ impl Browser {
             space: Cell::new(space::home().id),
             space_bar,
             menu_space: Cell::new(0),
+            panes: RefCell::new(HashMap::new()),
             last_in_space: RefCell::new(HashMap::new()),
             offers,
             offers_box,
@@ -351,6 +356,15 @@ impl Browser {
                 id
             })
             .collect();
+        // Pairs come back as pairs, with their pages built when one is shown.
+        for (i, saved) in session.tabs.iter().enumerate() {
+            let partner = saved.partner.and_then(|j| ids.get(j).copied());
+            if let (Some(a), Some(b)) = (ids.get(i).copied(), partner) {
+                if a != b && self.partner_of(a).is_none() && self.partner_of(b).is_none() {
+                    self.link(a, b);
+                }
+            }
+        }
         self.refresh_space_bar();
         self.apply_space();
         let front = ids.get(session.current).or(ids.first()).copied();
@@ -380,8 +394,17 @@ impl Browser {
             let current = current
                 .and_then(|i| tabs.get(i))
                 .and_then(|front| kept.iter().position(|t| t.id == front.id));
+            let position = |id: u64| kept.iter().position(|t| t.id == id);
             (
-                kept.iter().map(|t| (t.url.clone(), t.title.clone(), t.pinned, t.space)).collect::<Vec<_>>(),
+                kept.iter()
+                    .map(|t| TabState {
+                        url: t.url.clone(),
+                        title: t.title.clone(),
+                        pinned: t.pinned,
+                        space: t.space,
+                        partner: t.partner.and_then(position),
+                    })
+                    .collect::<Vec<_>>(),
                 current,
             )
         };
@@ -448,6 +471,7 @@ impl Browser {
                         this.move_tab(a, b);
                     }
                 }
+                "go" => this.navigate(&arg),
                 "space" => this.add_space(&arg),
                 "goto-space" => {
                     if let Ok(n) = arg.parse::<usize>() {
@@ -679,9 +703,22 @@ impl Browser {
         add("bookmarks", &["<Ctrl><Alt>B"], Rc::new(|b| b.open_bookmarks()));
         add("history", &["<Ctrl>Y"], Rc::new(|b| b.open_history()));
         add("tab-switcher", &["<Ctrl>K"], Rc::new(|b| b.open_tab_switcher()));
-        add("new-space", &["<Ctrl><Alt>N"], Rc::new(|b| b.new_space()));
+        add("new-space", &["<Ctrl><Alt>S"], Rc::new(|b| b.new_space()));
         add("space-rename", &[], Rc::new(|b| b.rename_space(b.menu_space.get())));
         add("space-delete", &[], Rc::new(|b| b.delete_space(b.menu_space.get())));
+        add("split", &["<Ctrl><Alt>N"], Rc::new(|b| b.split_current()));
+        add("pane-other", &["<Ctrl><Alt>Left", "<Ctrl><Alt>Right"], Rc::new(|b| {
+            let partner = b.current.get().and_then(|id| b.partner_of(id));
+            if let Some(partner) = partner {
+                b.select(partner);
+            }
+        }));
+        add("menu-split", &[], Rc::new(|b| {
+            let id = b.menu_tab.get();
+            b.select(id);
+            b.split_current();
+        }));
+        add("menu-unsplit", &[], Rc::new(|b| b.unlink(b.menu_tab.get())));
         add("menu-pin", &[], Rc::new(|b| {
             let id = b.menu_tab.get();
             let pinned = b.tabs.borrow().iter().any(|t| t.id == id && t.pinned);
@@ -813,6 +850,7 @@ impl Browser {
             url: url.to_owned(),
             title: title.to_owned(),
             private,
+            partner: None,
             space: self.space.get(),
             had_page: false,
             pinned: false,
@@ -894,7 +932,11 @@ impl Browser {
             if !has_view {
                 self.create_view(id, None);
             }
-            self.stack.set_visible_child_name(&id.to_string());
+            // Both pages of a split pair are there to be shown.
+            if let Some(partner) = self.partner_of(id) {
+                self.ensure_view(partner);
+            }
+            self.show(id);
             self.entry.set_text(&url);
             self.sync_field();
         }
@@ -902,6 +944,10 @@ impl Browser {
 
     fn close_tab(self: &Rc<Self>, id: u64) {
         let Some(idx) = self.tabs.borrow().iter().position(|t| t.id == id) else { return };
+        // Closing one page of a pair gives the other the whole area.
+        if self.partner_of(id).is_some() {
+            self.unlink(id);
+        }
         let tab = self.tabs.borrow_mut().remove(idx);
         if !tab.url.is_empty() {
             let mut closed = self.closed.borrow_mut();
@@ -1002,7 +1048,10 @@ impl Browser {
         } else {
             self.create_view(id, None); // loads the tab's url
         }
-        self.stack.set_visible_child_name(&id.to_string());
+        if let Some(partner) = self.partner_of(id) {
+            self.ensure_view(partner);
+        }
+        self.show(id);
         self.entry.set_text(&url);
         self.asking.set(false);
         self.offers_box.set_visible(false);
@@ -1060,7 +1109,7 @@ impl Browser {
         let view = builder.build();
         view.set_hexpand(true);
         view.set_vexpand(true);
-        self.stack.add_named(&view, Some(&id.to_string()));
+        self.mount(id, &view);
 
         let weak: Weak<Self> = Rc::downgrade(self);
         view.connect_title_notify({
@@ -1279,6 +1328,163 @@ impl Browser {
         });
     }
 
+    // ---- split view -------------------------------------------------------
+    //
+    // Two tabs shown side by side. Each keeps its row; the pair shares one
+    // area, a Paned holding both pages. Closing one gives the other the
+    // whole area back.
+
+    fn partner_of(&self, id: u64) -> Option<u64> {
+        self.tabs.borrow().iter().find(|t| t.id == id).and_then(|t| t.partner)
+    }
+
+    fn pair_key(a: u64, b: u64) -> String {
+        format!("pair-{}-{}", a.min(b), a.max(b))
+    }
+
+    /// The area that shows a tab: its own page, or its pair's.
+    fn show(&self, id: u64) {
+        let name = match self.partner_of(id) {
+            Some(p) => Self::pair_key(id, p),
+            None => id.to_string(),
+        };
+        self.stack.set_visible_child_name(&name);
+        // The page with the keyboard is outlined, when there are two.
+        for t in self.tabs.borrow().iter() {
+            if let Some(view) = &t.view {
+                if t.id == id && t.partner.is_some() {
+                    view.add_css_class("pane-live");
+                } else {
+                    view.remove_css_class("pane-live");
+                }
+            }
+        }
+    }
+
+    fn ensure_view(self: &Rc<Self>, id: u64) {
+        let needs = self.tabs.borrow().iter().any(|t| t.id == id && t.view.is_none() && !t.url.is_empty());
+        if needs {
+            self.create_view(id, None);
+        }
+    }
+
+    /// Where a page goes: in its pair's area, or the stack on its own.
+    fn mount(&self, id: u64, view: &WebView) {
+        if let Some(p) = self.partner_of(id) {
+            if let Some(paned) = self.panes.borrow().get(&Self::pair_key(id, p)) {
+                if id < p {
+                    paned.set_start_child(Some(view));
+                } else {
+                    paned.set_end_child(Some(view));
+                }
+                return;
+            }
+        }
+        self.stack.add_named(view, Some(&id.to_string()));
+    }
+
+    /// Two tabs become a pair; pages that exist move into the shared area.
+    fn link(self: &Rc<Self>, a: u64, b: u64) {
+        if a == b || self.partner_of(a).is_some() || self.partner_of(b).is_some() {
+            return;
+        }
+        let key = Self::pair_key(a, b);
+        let paned = gtk::Paned::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .resize_start_child(true)
+            .resize_end_child(true)
+            .shrink_start_child(false)
+            .shrink_end_child(false)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+        paned.add_css_class("pair");
+        // Half and half: once it has a width to halve, the first time it shows.
+        let placed = Cell::new(false);
+        paned.connect_map(move |paned| {
+            if placed.replace(true) {
+                return;
+            }
+            let paned = paned.clone();
+            glib::idle_add_local_once(move || {
+                if paned.width() > 0 {
+                    paned.set_position(paned.width() / 2);
+                }
+            });
+        });
+        let views: Vec<(u64, Option<WebView>)> = {
+            let mut tabs = self.tabs.borrow_mut();
+            for t in tabs.iter_mut() {
+                if t.id == a {
+                    t.partner = Some(b);
+                } else if t.id == b {
+                    t.partner = Some(a);
+                }
+            }
+            tabs.iter().filter(|t| t.id == a || t.id == b).map(|t| (t.id, t.view.clone())).collect()
+        };
+        self.panes.borrow_mut().insert(key.clone(), paned.clone());
+        self.stack.add_named(&paned, Some(&key));
+        for (id, view) in views {
+            if let Some(view) = view {
+                self.stack.remove(&view);
+                self.mount(id, &view);
+            }
+        }
+        self.touch();
+    }
+
+    /// The pair is two tabs again, each with a page of its own.
+    fn unlink(self: &Rc<Self>, id: u64) {
+        let Some(partner) = self.partner_of(id) else { return };
+        let key = Self::pair_key(id, partner);
+        let Some(paned) = self.panes.borrow_mut().remove(&key) else { return };
+        paned.set_start_child(None::<&gtk::Widget>);
+        paned.set_end_child(None::<&gtk::Widget>);
+        let views: Vec<(u64, Option<WebView>)> = {
+            let mut tabs = self.tabs.borrow_mut();
+            for t in tabs.iter_mut() {
+                if t.id == id || t.id == partner {
+                    t.partner = None;
+                }
+            }
+            tabs.iter().filter(|t| t.id == id || t.id == partner).map(|t| (t.id, t.view.clone())).collect()
+        };
+        self.stack.remove(&paned);
+        for (tab, view) in views {
+            if let Some(view) = view {
+                view.remove_css_class("pane-live");
+                self.stack.add_named(&view, Some(&tab.to_string()));
+            }
+        }
+        if let Some(front) = self.current.get() {
+            self.show(front);
+        }
+        self.touch();
+    }
+
+    /// The page in front, and a new one beside it, ready for an address.
+    fn split_current(self: &Rc<Self>) {
+        let Some(id) = self.current.get() else { return };
+        if self.partner_of(id).is_some() {
+            return;
+        }
+        // A blank tab has nothing to split from.
+        if self.tabs.borrow().iter().any(|t| t.id == id && t.url.is_empty() && t.view.is_none()) {
+            return;
+        }
+        let space = self.space.get();
+        let new = self.add_tab("", "", None, false);
+        if let Some(t) = self.tabs.borrow_mut().iter_mut().find(|t| t.id == new) {
+            t.space = space;
+        }
+        // The new page exists at once, blank, so the pair has two pages to show.
+        self.link(id, new);
+        self.create_view(new, None);
+        self.select(new);
+        self.focus_address();
+    }
+
     // ---- spaces -----------------------------------------------------------
 
     /// Only the tabs of the space in front are shown; the column takes its
@@ -1491,6 +1697,11 @@ impl Browser {
             let pinned = b.tabs.borrow().iter().any(|t| t.id == id && t.pinned);
             let model = gio::Menu::new();
             model.append(Some(if pinned { "Unpin tab" } else { "Pin tab" }), Some("win.menu-pin"));
+            if b.partner_of(id).is_some() {
+                model.append(Some("Separate split tabs"), Some("win.menu-unsplit"));
+            } else {
+                model.append(Some("Split view"), Some("win.menu-split"));
+            }
             model.append(Some("Duplicate"), Some("win.menu-duplicate"));
             model.append(Some("Copy address"), Some("win.menu-copy"));
             let close = gio::Menu::new();
@@ -1953,7 +2164,7 @@ impl Browser {
             .tabs
             .borrow()
             .iter()
-            .filter(|t| Some(t.id) != current && !t.private && !t.pinned && now.duration_since(t.last_seen) >= wait)
+            .filter(|t| Some(t.id) != current && !t.private && !t.pinned && t.partner.is_none() && now.duration_since(t.last_seen) >= wait)
             .filter(|t| !self.tabs.borrow().iter().any(|o| o.id != t.id && o.group == t.group))
             .filter_map(|t| t.view.clone().map(|v| (t.id, t.last_seen, v)))
             .filter(|(_, _, v)| !v.is_playing_audio() && !v.is_loading())
