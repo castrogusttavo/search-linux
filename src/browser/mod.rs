@@ -42,6 +42,9 @@ struct Tab {
     title: String,
     /// Its own cookie jar, no history, nothing kept when it closes.
     private: bool,
+    /// A page has been shown in it. A tab that only ever produced a download
+    /// has nothing to keep.
+    had_page: bool,
     /// Kept at the top as a tile with its letter; never sleeps.
     pinned: bool,
     tile: Option<gtk::Button>,
@@ -85,6 +88,9 @@ pub struct Browser {
     curtain: RefCell<Curtain>,
     sheets: RefCell<HashMap<String, webkit6::UserStyleSheet>>,
     downloads: downloads::Rows,
+    /// The tab the context menu was opened on, and the one menu it uses.
+    menu_tab: Cell<u64>,
+    menu: gtk::PopoverMenu,
     offers: Rc<ItemList>,
     offers_box: gtk::Box,
     panel: Rc<Panel>,
@@ -258,6 +264,8 @@ impl Browser {
             curtain: RefCell::new(store::load("curtain")),
             sheets: RefCell::new(HashMap::new()),
             downloads: Rc::new(RefCell::new(Vec::new())),
+            menu_tab: Cell::new(0),
+            menu: gtk::PopoverMenu::from_model(None::<&gio::MenuModel>),
             offers,
             offers_box,
             panel,
@@ -387,6 +395,11 @@ impl Browser {
                 "js" => {
                     if let Some(v) = this.current_view() {
                         v.evaluate_javascript(&arg, Some(PICKER_WORLD), None, gio::Cancellable::NONE, |_| {});
+                    }
+                }
+                "move" => {
+                    if let Some((a, b)) = arg.split_once(',').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))) {
+                        this.move_tab(a, b);
                     }
                 }
                 "action" => {
@@ -611,6 +624,35 @@ impl Browser {
         add("bookmarks", &["<Ctrl><Alt>B"], Rc::new(|b| b.open_bookmarks()));
         add("history", &["<Ctrl>Y"], Rc::new(|b| b.open_history()));
         add("tab-switcher", &["<Ctrl>K"], Rc::new(|b| b.open_tab_switcher()));
+        add("menu-pin", &[], Rc::new(|b| {
+            let id = b.menu_tab.get();
+            let pinned = b.tabs.borrow().iter().any(|t| t.id == id && t.pinned);
+            b.set_pinned(id, !pinned);
+        }));
+        add("menu-duplicate", &[], Rc::new(|b| {
+            let id = b.menu_tab.get();
+            let url = b.tabs.borrow().iter().find(|t| t.id == id).map(|t| t.url.clone());
+            if let Some(url) = url.filter(|u| !u.is_empty()) {
+                b.new_tab(&url);
+            }
+        }));
+        add("menu-copy", &[], Rc::new(|b| {
+            let id = b.menu_tab.get();
+            let url = b.tabs.borrow().iter().find(|t| t.id == id).map(|t| t.url.clone());
+            if let Some(url) = url.filter(|u| !u.is_empty()) {
+                b.window.clipboard().set_text(&url);
+            }
+        }));
+        add("menu-close", &[], Rc::new(|b| b.close_tab(b.menu_tab.get())));
+        add("menu-close-others", &[], Rc::new(|b| {
+            let keep = b.menu_tab.get();
+            let others: Vec<u64> =
+                b.tabs.borrow().iter().filter(|t| t.id != keep && !t.pinned).map(|t| t.id).collect();
+            for id in others {
+                b.close_tab(id);
+            }
+            b.select(keep);
+        }));
         add("close-window", &[], Rc::new(|b| b.window.close()));
         add("minimize", &[], Rc::new(|b| b.window.minimize()));
         add("zoom", &["F11"], Rc::new(|b| {
@@ -694,12 +736,14 @@ impl Browser {
         row.set_widget_name(&id.to_string());
         row.add_css_class("tab-row");
         self.list.append(&row);
+        self.wire_row(&row, id);
 
         self.tabs.borrow_mut().push(Tab {
             id,
             url: url.to_owned(),
             title: title.to_owned(),
             private,
+            had_page: false,
             pinned: false,
             tile: None,
             group: group.unwrap_or(id),
@@ -792,6 +836,9 @@ impl Browser {
             if let Some(child) = tile.parent() {
                 self.pins.remove(&child);
             }
+        }
+        if self.menu.parent().is_some_and(|p| p == *tab.row.upcast_ref::<gtk::Widget>()) {
+            self.menu.unparent();
         }
         self.list.remove(&tab.row);
         if let Some(view) = &tab.view {
@@ -920,7 +967,7 @@ impl Browser {
         } else if self.tabs.borrow().iter().any(|t| t.id == id && t.private) {
             // Its own cookie jar; gone with the tab.
             let session = webkit6::NetworkSession::new_ephemeral();
-            downloads::watch(&session, self.downloads.clone(), self.speaker());
+            downloads::watch(&session, self.downloads.clone(), self.speaker(), self.download_done());
             builder = builder.network_session(&session);
         }
         let view = builder.build();
@@ -965,7 +1012,9 @@ impl Browser {
         // WebKit only refuses what it can't show; turning that into a file is
         // up to the browser: a type it can't display, or a server that says
         // the response is an attachment.
-        view.connect_decide_policy(|_, decision, kind| {
+        view.connect_decide_policy({
+            let weak = weak.clone();
+            move |_, decision, kind| {
             if kind != webkit6::PolicyDecisionType::Response {
                 return false;
             }
@@ -982,10 +1031,18 @@ impl Browser {
                 return true;
             }
             false
+            }
         });
         view.connect_load_changed({
             let weak = weak.clone();
             move |v, event| {
+                if event == webkit6::LoadEvent::Committed {
+                    if let Some(b) = weak.upgrade() {
+                        if let Some(t) = b.tabs.borrow_mut().iter_mut().find(|t| t.id == id) {
+                            t.had_page = true;
+                        }
+                    }
+                }
                 if event == webkit6::LoadEvent::Finished {
                     if let Some(b) = weak.upgrade() {
                         b.record_visit(id, v.uri().as_deref(), v.title().as_deref());
@@ -1133,6 +1190,79 @@ impl Browser {
                 }
             }
         });
+    }
+
+    // ---- the row: context menu and dragging --------------------------------
+
+    fn wire_row(self: &Rc<Self>, row: &gtk::ListBoxRow, id: u64) {
+        // Right-click: a short menu for that tab.
+        let click = gtk::GestureClick::builder().button(3).build();
+        let this = Rc::downgrade(self);
+        let target = row.clone();
+        click.connect_pressed(move |_, _, x, y| {
+            let Some(b) = this.upgrade() else { return };
+            b.menu_tab.set(id);
+            let pinned = b.tabs.borrow().iter().any(|t| t.id == id && t.pinned);
+            let model = gio::Menu::new();
+            model.append(Some(if pinned { "Unpin tab" } else { "Pin tab" }), Some("win.menu-pin"));
+            model.append(Some("Duplicate"), Some("win.menu-duplicate"));
+            model.append(Some("Copy address"), Some("win.menu-copy"));
+            let close = gio::Menu::new();
+            close.append(Some("Close other tabs"), Some("win.menu-close-others"));
+            close.append(Some("Close tab"), Some("win.menu-close"));
+            model.append_section(None, &close);
+            b.menu.set_menu_model(Some(&model));
+            if b.menu.parent().is_some() {
+                b.menu.unparent();
+            }
+            b.menu.set_parent(&target);
+            b.menu.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+            b.menu.set_has_arrow(false);
+            b.menu.popup();
+        });
+        row.add_controller(click);
+
+        // Drag a tab to where it should be.
+        let drag = gtk::DragSource::builder().actions(gtk::gdk::DragAction::MOVE).build();
+        drag.connect_prepare(move |_, _, _| {
+            Some(gtk::gdk::ContentProvider::for_value(&id.to_string().to_value()))
+        });
+        row.add_controller(drag);
+        let drop = gtk::DropTarget::new(glib::Type::STRING, gtk::gdk::DragAction::MOVE);
+        let this = Rc::downgrade(self);
+        drop.connect_drop(move |_, value, _, _| {
+            let (Some(b), Ok(from)) = (this.upgrade(), value.get::<String>()) else { return false };
+            match from.parse::<u64>() {
+                Ok(from) if from != id => {
+                    b.move_tab(from, id);
+                    true
+                }
+                _ => false,
+            }
+        });
+        row.add_controller(drop);
+    }
+
+    /// `from` takes the place of `onto`, the others making room.
+    fn move_tab(&self, from: u64, onto: u64) {
+        let (row, index) = {
+            let mut tabs = self.tabs.borrow_mut();
+            let (Some(a), Some(b)) = (
+                tabs.iter().position(|t| t.id == from),
+                tabs.iter().position(|t| t.id == onto),
+            ) else {
+                return;
+            };
+            let tab = tabs.remove(a);
+            tabs.insert(b, tab);
+            (tabs[b].row.clone(), b as i32)
+        };
+        self.list.remove(&row);
+        self.list.insert(&row, index);
+        if self.current.get() == Some(from) && row.is_visible() {
+            self.list.select_row(Some(&row));
+        }
+        self.touch();
     }
 
     // ---- pins -------------------------------------------------------------
@@ -1327,8 +1457,25 @@ impl Browser {
 
     fn wire_downloads(self: &Rc<Self>) {
         if let Some(session) = webkit6::NetworkSession::default() {
-            downloads::watch(&session, self.downloads.clone(), self.speaker());
+            downloads::watch(&session, self.downloads.clone(), self.speaker(), self.download_done());
         }
+    }
+
+    /// A tab that only ever produced a download has nothing left to show.
+    fn download_done(self: &Rc<Self>) -> Rc<dyn Fn(Option<WebView>)> {
+        let this = Rc::downgrade(self);
+        Rc::new(move |view| {
+            let (Some(b), Some(view)) = (this.upgrade(), view) else { return };
+            let empty = b
+                .tabs
+                .borrow()
+                .iter()
+                .find(|t| t.view.as_ref() == Some(&view) && !t.had_page)
+                .map(|t| t.id);
+            if let Some(id) = empty {
+                b.close_tab(id);
+            }
+        })
     }
 
     fn open_downloads(self: &Rc<Self>) {

@@ -63,7 +63,15 @@ pub fn describe(state: &State) -> String {
 }
 
 /// Watch a session for downloads. `say` is told what to show the person.
-pub fn watch(session: &NetworkSession, rows: Rows, say: Rc<dyn Fn(String)>) {
+/// `done` is told which page a download came from once it has finished, one
+/// way or the other: a page that only existed to start a download goes then,
+/// not before (closing it would cancel the download).
+pub fn watch(
+    session: &NetworkSession,
+    rows: Rows,
+    say: Rc<dyn Fn(String)>,
+    done: Rc<dyn Fn(Option<webkit6::WebView>)>,
+) {
     session.connect_download_started(move |_, download| {
         let index = {
             let mut rows = rows.borrow_mut();
@@ -112,14 +120,18 @@ pub fn watch(session: &NetworkSession, rows: Rows, say: Rc<dyn Fn(String)>) {
         download.connect_finished({
             let rows = rows.clone();
             let say = say.clone();
-            move |_| {
-                let mut rows = rows.borrow_mut();
-                if let Some(row) = rows.get_mut(index) {
-                    if row.state != State::Failed {
-                        row.state = State::Done;
-                        say(format!("Downloaded {}", row.name));
+            let done = done.clone();
+            move |d| {
+                {
+                    let mut rows = rows.borrow_mut();
+                    if let Some(row) = rows.get_mut(index) {
+                        if row.state != State::Failed {
+                            row.state = State::Done;
+                            say(format!("Downloaded {}", row.name));
+                        }
                     }
                 }
+                done(d.web_view());
             }
         });
     });
