@@ -14,6 +14,7 @@ mod shield;
 mod store;
 mod translate;
 mod vault;
+mod whatsnew;
 mod wall;
 
 use std::rc::Rc;
@@ -69,6 +70,11 @@ fn launch(app: &adw::Application) -> Rc<browser::Browser> {
         .map(|u| u.split(',').map(str::to_owned).collect())
         .unwrap_or_default();
     browser.start(&urls);
+    // The first time, a welcome; after an update, what is new. Not while a
+    // test is driving the window with pages of its own.
+    if urls.is_empty() || std::env::var_os("SEARCH_WELCOME").is_some() {
+        browser.greet();
+    }
     if let Ok(spec) = std::env::var("SEARCH_DO") {
         browser.dev_steps(&spec);
     }

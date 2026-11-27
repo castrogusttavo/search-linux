@@ -65,6 +65,16 @@ pub fn css(dim: bool) -> String {
         ));
     }
 
+    // The swatches in Themes: one rule for each colour and gradient, in the
+    // scheme that is showing.
+    for (i, c) in crate::wall::COLORS.iter().enumerate() {
+        washes.push_str(&format!(".sw-{i} {{ background-color: {}; }}\n", if dim { c.dark } else { c.light }));
+    }
+    for (i, g) in crate::wall::GRADIENTS.iter().enumerate() {
+        let (a, b) = if dim { g.dark } else { g.light };
+        washes.push_str(&format!(".gr-{i} {{ background-image: linear-gradient(160deg, {a}, {b}); }}\n"));
+    }
+
     format!(
         r#"
 * {{
@@ -189,6 +199,119 @@ entry.field-entry > text {{ min-height: 22px; }}
 
 .pair > separator {{ min-width: 1px; background-color: {hairline}; background-image: none; }}
 .pane-live {{ outline: 1px solid {ink_soft}; outline-offset: -1px; }}
+
+/* ---- the welcome ---------------------------------------------------------- */
+
+.welcome {{ background-color: {ground}; padding: 40px 24px 28px 24px; }}
+.welcome-title {{ font-size: 30px; font-weight: 600; color: {ink}; }}
+.welcome-lead {{ font-size: 15px; color: {muted}; }}
+.welcome-point {{ font-size: 14px; color: {ink}; }}
+.welcome-note {{ font-size: 13px; color: {muted}; }}
+.welcome-choice {{
+  border: 1px solid {hairline};
+  border-radius: 12px;
+  padding: 12px 14px;
+  font-size: 13px;
+  color: {ink};
+}}
+.welcome-way {{
+  min-width: 150px;
+  min-height: 64px;
+  border-radius: 12px;
+  border: 1px solid {hairline};
+  box-shadow: none;
+  background-image: none;
+  background: none;
+  color: {muted};
+  font-size: 14px;
+}}
+.welcome-way:checked {{ background-color: {wash}; color: {ink}; border-color: {muted}; }}
+.welcome-foot {{ padding-top: 18px; }}
+.welcome-dot {{ min-width: 6px; min-height: 6px; border-radius: 3px; background-color: {faint}; }}
+.welcome-dot.on {{ background-color: {ink}; }}
+.welcome-primary {{
+  min-height: 34px;
+  padding: 0 18px;
+  border-radius: 17px;
+  border: none;
+  box-shadow: none;
+  background-image: none;
+  background-color: {ink};
+  color: {ground};
+  font-weight: 500;
+}}
+.welcome-quiet {{
+  min-height: 34px;
+  padding: 0 12px;
+  border: none;
+  box-shadow: none;
+  background: none;
+  color: {muted};
+}}
+
+/* ---- settings ----------------------------------------------------------- */
+
+.settings-left {{ background-color: {ground}; padding-bottom: 12px; }}
+list.settings-rail, list.settings-rail > row {{ background: none; }}
+.settings-rail-row {{
+  min-height: 30px;
+  border-radius: 9px;
+  margin: 1px 10px;
+  padding: 0 10px;
+  color: {muted};
+  font-size: 13px;
+}}
+.settings-rail-row:hover {{ background-color: {hover}; }}
+.settings-rail-row:selected {{ background-color: {wash}; color: {ink}; }}
+.settings-page {{ padding: 22px 28px 28px 28px; }}
+.settings-heading {{ font-size: 20px; font-weight: 600; color: {ink}; margin-bottom: 4px; }}
+.settings-group {{ border: 1px solid {hairline}; border-radius: 12px; }}
+.settings-row {{ padding: 12px 14px; }}
+.settings-title {{ font-size: 13px; color: {ink}; }}
+.settings-sub, .settings-note {{ font-size: 12px; color: {muted}; }}
+.settings-prose {{ font-size: 13px; color: {ink}; }}
+.settings-key {{
+  font-size: 11px;
+  font-weight: 500;
+  color: {muted};
+  border: 1px solid {hairline};
+  border-radius: 5px;
+  padding: 1px 7px;
+}}
+.segmented {{ border: 1px solid {hairline}; border-radius: 9px; padding: 2px; }}
+.seg {{
+  min-height: 24px;
+  padding: 0 12px;
+  border-radius: 7px;
+  border: none;
+  box-shadow: none;
+  background-image: none;
+  background: none;
+  color: {muted};
+  font-size: 12px;
+}}
+.seg:hover {{ background-color: {hover}; }}
+.seg:checked {{ background-color: {wash}; color: {ink}; }}
+.settings-button {{
+  min-height: 26px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid {hairline};
+  box-shadow: none;
+  background-image: none;
+  background: none;
+  color: {ink};
+  font-size: 12px;
+}}
+.settings-button:hover {{ background-color: {hover}; }}
+.swatch {{
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0;
+  border-radius: 10px;
+  border: 1px solid {hairline};
+  box-shadow: none;
+}}
 
 /* ---- tabs across the top ------------------------------------------------ */
 

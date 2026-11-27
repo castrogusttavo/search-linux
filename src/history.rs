@@ -88,6 +88,10 @@ impl History {
         added
     }
 
+    pub fn clear(&mut self) {
+        self.visits.clear();
+    }
+
     /// Every word typed must be in the address or the title. Places you go
     /// often and lately come first; with nothing typed, the latest.
     pub fn search(&self, query: &str, limit: usize, now: u64) -> Vec<&Visit> {

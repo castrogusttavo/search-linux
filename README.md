@@ -13,7 +13,7 @@ what is done and what is not.
 
 ## Build
 
-Needs GTK 4.12+, libadwaita 1.4+, WebKitGTK 6.0 (2.42+) and a Rust toolchain.
+Needs GTK 4.12+, libadwaita 1.4+, WebKitGTK 6.0 (2.42+) and a Rust toolchain and a C compiler (SQLite is built in, for importing).
 
 ```sh
 # Arch
@@ -38,6 +38,7 @@ cargo run                 # development
 | `Ctrl+Shift+R` reading mode · `Ctrl+F` find | `Ctrl+Shift+H` hide something · `Ctrl+Shift+U` what is hidden |
 | `Ctrl+D` duplicate · `Ctrl+Shift+C` copy address · `Ctrl+Shift+V` paste and go | `Ctrl+Shift+P` pin · `Ctrl+Shift+N` private tab · `Ctrl+,` settings |
 | `Ctrl+Alt+L` passwords · `Ctrl+P` print | `Ctrl+=` `Ctrl+-` `Ctrl+0` zoom |
+| `Ctrl+Shift+S` tabs down the left or across the top | `Ctrl+Shift+O` outline · `Ctrl+Shift+Y` translate |
 | `F5` / `Ctrl+R` reload · `Ctrl+Alt+R` reload from origin | `Esc` puts away whatever is open |
 
 ## Where things are

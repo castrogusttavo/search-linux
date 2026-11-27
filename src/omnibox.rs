@@ -5,10 +5,17 @@
 
 use url::Url;
 
+#[cfg(test)]
 const SEARCH_URL: &str = "https://duckduckgo.com/?q=";
 
 /// Resolve the text typed into the field. `None` for empty input.
+#[cfg(test)]
 pub fn resolve(input: &str) -> Option<String> {
+    resolve_with(input, SEARCH_URL)
+}
+
+/// The same, with the search address to use for what isn't an address.
+pub fn resolve_with(input: &str, search_base: &str) -> Option<String> {
     let text = input.trim();
     if text.is_empty() {
         return None;
@@ -27,12 +34,12 @@ pub fn resolve(input: &str) -> Option<String> {
         }
     }
 
-    Some(search(text))
+    Some(search_in(search_base, text))
 }
 
-pub fn search(query: &str) -> String {
+pub fn search_in(base: &str, query: &str) -> String {
     let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
-    format!("{SEARCH_URL}{encoded}")
+    format!("{base}{encoded}")
 }
 
 /// Short name for a tab before its page has given a title.
@@ -118,6 +125,16 @@ mod tests {
     #[test]
     fn words_become_a_search() {
         assert_eq!(resolve("rust gtk4").unwrap(), "https://duckduckgo.com/?q=rust+gtk4");
+    }
+
+    #[test]
+    fn the_search_goes_where_it_is_told() {
+        assert_eq!(
+            resolve_with("rust gtk4", "https://www.google.com/search?q=").unwrap(),
+            "https://www.google.com/search?q=rust+gtk4"
+        );
+        // An address is an address whatever the engine.
+        assert_eq!(resolve_with("example.com", "https://www.google.com/search?q=").unwrap(), "https://example.com/");
     }
 
     #[test]

@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.0.5
+
+Everything the original had that a Linux browser can have, and a welcome.
+
+**Added**
+- **Tabs across the top** (`Ctrl+Shift+S` flips between that and down the left):
+  the same tabs as pills in a strip, with the pins, spaces and Settings beside
+  them. Both layouts share one body per tab, so nothing is built twice.
+- **Themes**: a wall behind the blank tab, drawn once as its background (so it
+  costs nothing while you browse): a colour, a gradient, or a picture of your
+  own, each with a light and a dark.
+- **Settings** in the original's own shape: a rail of sections (What's New,
+  General, Appearance, Themes, Tabs, Browsing, Spaces & Pins, Passwords, Privacy,
+  Keyboard, About) and rows with their controls, replacing the stock preferences
+  window. Choose the search engine; see and undo what was paused or kept awake;
+  clear history.
+- **Bring things over** from Chrome, Chromium, Brave, Edge, Vivaldi, Opera,
+  Helium and Firefox: bookmarks and history, read once when you ask, from a copy
+  of the other browser's files, merged without duplicates. Passwords are not
+  brought: those browsers lock them with the desktop's keyring.
+- **Page outline** (`Ctrl+Shift+O`): the page's headings, to jump to one.
+- **Page translation** (`Ctrl+Shift+Y`): through a LibreTranslate-compatible
+  server **you** set in Settings › Browsing. Until one is set nothing is sent;
+  the first time for a server you are told what goes where; only the page's text
+  is sent. The same keys put the original back.
+- **A welcome** on the first run: what this is, bringing your things over, which
+  way to hold the tabs, and whether links from other programs open here. And
+  after an update, a note of what changed.
+
+**Fixed**
+- A page-translation script skipped every paragraph (it matched `P` inside the
+  word `SCRIPT`); found by a test and fixed before release.
+
+**Not in this one** (and not coming): Chrome extensions (WebKitGTK has no
+equivalent of what the Mac version uses), iCloud sync and Handoff. The original's
+murals and stickers are its authors' artwork and are not copied; a colour,
+gradient or your own picture stand in.
+
 ## 0.0.4
 
 Passwords, and what a browser needs to be the one you open links in.

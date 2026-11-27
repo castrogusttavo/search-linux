@@ -20,6 +20,47 @@ pub enum Look {
     System,
 }
 
+/// Where an address bar search goes.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    #[default]
+    DuckDuckGo,
+    Google,
+    Bing,
+    Brave,
+    Startpage,
+    Ecosia,
+}
+
+impl Engine {
+    pub const ALL: [Engine; 6] =
+        [Engine::DuckDuckGo, Engine::Google, Engine::Bing, Engine::Brave, Engine::Startpage, Engine::Ecosia];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Engine::DuckDuckGo => "DuckDuckGo",
+            Engine::Google => "Google",
+            Engine::Bing => "Bing",
+            Engine::Brave => "Brave Search",
+            Engine::Startpage => "Startpage",
+            Engine::Ecosia => "Ecosia",
+        }
+    }
+
+    /// The address a search is appended to.
+    pub fn url(self) -> &'static str {
+        match self {
+            Engine::DuckDuckGo => "https://duckduckgo.com/?q=",
+            Engine::Google => "https://www.google.com/search?q=",
+            Engine::Bing => "https://www.bing.com/search?q=",
+            Engine::Brave => "https://search.brave.com/search?q=",
+            Engine::Startpage => "https://www.startpage.com/do/search?q=",
+            Engine::Ecosia => "https://www.ecosia.org/search?q=",
+        }
+    }
+}
+
 /// Where the tabs are: down the left, or across the top.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -64,6 +105,7 @@ impl SleepPace {
 pub struct Settings {
     pub look: Look,
     pub layout: Layout,
+    pub engine: Engine,
     /// Behind the blank tab.
     pub wall: Wall,
     pub sleep: SleepPace,
@@ -83,6 +125,10 @@ pub struct Settings {
     pub translate_to: String,
     /// The server the person agreed to send page text to.
     pub translate_consent: String,
+    /// The welcome has been seen (or skipped).
+    pub onboarded: bool,
+    /// The version last run, to say what is new after an update.
+    pub last_version: String,
 }
 
 impl Default for Settings {
@@ -90,6 +136,7 @@ impl Default for Settings {
         Settings {
             look: Look::System,
             layout: Layout::Sidebar,
+            engine: Engine::DuckDuckGo,
             wall: Wall::default(),
             sleep: SleepPace::Normal,
             shield: true,
@@ -99,6 +146,8 @@ impl Default for Settings {
             translate_url: String::new(),
             translate_to: String::new(),
             translate_consent: String::new(),
+            onboarded: false,
+            last_version: String::new(),
         }
     }
 }
@@ -174,6 +223,21 @@ mod tests {
     }
 
     #[test]
+    fn every_engine_has_a_name_and_a_search_address() {
+        for e in Engine::ALL {
+            assert!(!e.name().is_empty());
+            assert!(e.url().starts_with("https://") && e.url().ends_with("q="), "{}", e.name());
+        }
+        assert_eq!(Settings::default().engine, Engine::DuckDuckGo);
+    }
+
+    #[test]
+    fn a_new_install_is_not_onboarded_and_an_old_file_is_read_as_new() {
+        assert!(!Settings::default().onboarded);
+        assert!(Settings::default().last_version.is_empty());
+    }
+
+    #[test]
     fn the_layout_defaults_to_the_sidebar_and_flips() {
         assert_eq!(Settings::default().layout, Layout::Sidebar);
         assert_eq!(Layout::Sidebar.other(), Layout::Top);
@@ -200,6 +264,7 @@ mod tests {
         let s = Settings {
             look: Look::Light,
             layout: Layout::Top,
+            engine: Engine::Brave,
             wall: Wall::default(),
             sleep: SleepPace::Sooner,
             shield: false,
@@ -209,6 +274,8 @@ mod tests {
             translate_url: "http://localhost:5000".into(),
             translate_to: "pt".into(),
             translate_consent: String::new(),
+            onboarded: true,
+            last_version: "0.0.5".into(),
         };
         let back: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
         assert_eq!(s, back);

@@ -33,8 +33,9 @@ mod items;
 mod page_tools;
 mod layout;
 mod passwords;
-mod preferences;
-pub use preferences::apply_look;
+mod settings_window;
+mod welcome;
+pub use settings_window::apply_look;
 use find::FindBar;
 use items::{Item, ItemList, Panel};
 
@@ -128,6 +129,8 @@ pub struct Browser {
     vault_used: Cell<Instant>,
     vault_busy: Cell<bool>,
     permissions: RefCell<Permissions>,
+    /// The first-run welcome, over the whole window.
+    welcome: gtk::Box,
     /// Tabs whose page is showing a translation.
     translated: RefCell<std::collections::HashSet<u64>>,
     fill_box: gtk::Box,
@@ -327,8 +330,15 @@ impl Browser {
         root.append(&top_handle);
         paned.set_vexpand(true);
         root.append(&paned);
+        // The welcome covers the whole window, tabs and all.
+        let welcome = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        welcome.add_css_class("welcome");
+        welcome.set_visible(false);
+        let whole = gtk::Overlay::new();
+        whole.set_child(Some(&root));
+        whole.add_overlay(&welcome);
         let toasts = adw::ToastOverlay::new();
-        toasts.set_child(Some(&root));
+        toasts.set_child(Some(&whole));
 
         let window = adw::ApplicationWindow::builder()
             .application(app)
@@ -378,6 +388,7 @@ impl Browser {
             vault_used: Cell::new(Instant::now()),
             vault_busy: Cell::new(false),
             permissions: RefCell::new(store::load("permissions")),
+            welcome,
             translated: RefCell::new(std::collections::HashSet::new()),
             fill_box,
             fill_list,
@@ -410,7 +421,7 @@ impl Browser {
     pub fn start(self: &Rc<Self>, urls: &[String]) {
         if !urls.is_empty() {
             for url in urls {
-                if let Some(url) = omnibox::resolve(url) {
+                if let Some(url) = omnibox::resolve_with(url, settings::get().engine.url()) {
                     self.new_tab(&url);
                 }
             }
@@ -421,7 +432,7 @@ impl Browser {
 
     /// A link from outside (another program, the command line): a tab for it.
     pub fn open_url(self: &Rc<Self>, text: &str) {
-        if let Some(url) = omnibox::resolve(text) {
+        if let Some(url) = omnibox::resolve_with(text, settings::get().engine.url()) {
             self.new_tab(&url);
         }
     }
@@ -570,6 +581,8 @@ impl Browser {
                     }
                 }
                 "go" => this.navigate(&arg),
+                // Dev: open Settings at a section.
+                "settings" => this.show_settings(&arg),
                 "shield-here" => {
                     if let Some(id) = this.current.get() {
                         this.toggle_shield_here(id);
@@ -614,12 +627,21 @@ impl Browser {
     /// `SEARCH_SHOT=path`), for comparing against the original.
     pub fn shoot(&self, path: &str) -> bool {
         use gtk::gdk::prelude::PaintableExt;
-        let (w, h) = (self.window.width(), self.window.height());
-        let paintable = gtk::WidgetPaintable::new(Some(&self.window));
+        // Dev: `SEARCH_SHOT_OF=Settings` renders that window instead.
+        let target: gtk::Window = match std::env::var("SEARCH_SHOT_OF") {
+            Ok(title) => gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|t| t.downcast::<gtk::Window>().ok())
+                .find(|w| w.title().is_some_and(|t| t == title))
+                .unwrap_or_else(|| self.window.clone().upcast()),
+            Err(_) => self.window.clone().upcast(),
+        };
+        let (w, h) = (target.width(), target.height());
+        let paintable = gtk::WidgetPaintable::new(Some(&target));
         let snapshot = gtk::Snapshot::new();
         paintable.snapshot(&snapshot, w as f64, h as f64);
         let rendered = snapshot.to_node().and_then(|node| {
-            let renderer = self.window.native()?.renderer()?;
+            let renderer = target.native()?.renderer()?;
             Some(renderer.render_texture(&node, None))
         });
         match rendered {
@@ -789,12 +811,7 @@ impl Browser {
             }
         }));
         add("settings", &["<Ctrl>comma"], Rc::new(|b| {
-            let this = Rc::downgrade(b);
-            preferences::show(&b.window, move |on| {
-                if let Some(b) = this.upgrade() {
-                    b.apply_shield(on);
-                }
-            });
+            b.show_settings("general");
         }));
         add("hide", &["<Ctrl><Shift>H"], Rc::new(|b| {
             if let Some(v) = b.current_view() {
@@ -1188,7 +1205,7 @@ impl Browser {
     // ---- pages ----------------------------------------------------------
 
     fn navigate(self: &Rc<Self>, text: &str) {
-        let (Some(url), Some(id)) = (omnibox::resolve(text), self.current.get()) else { return };
+        let (Some(url), Some(id)) = (omnibox::resolve_with(text, settings::get().engine.url()), self.current.get()) else { return };
 
         let has_view = {
             let mut tabs = self.tabs.borrow_mut();
