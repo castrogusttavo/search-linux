@@ -170,12 +170,17 @@ jobs:
             APPIMAGE_EXTRACT_AND_RUN=1 timeout 60 dbus-run-session -- cage -- dist/Search-*.AppImage > /tmp/smoke/log 2>&1 || true
           tail -30 /tmp/smoke/log
           test -s /tmp/smoke/shot.png
+      # Two uploads, not one with two paths: with paths from different folders the
+      # artifact keeps their full paths, and the release gets folders, not files.
       - uses: actions/upload-artifact@v4
         with:
           name: packages-appimage
-          path: |
-            dist/*.AppImage
-            /tmp/smoke/shot.png
+          path: dist/*.AppImage
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-appimage
+          path: /tmp/smoke/shot.png
 
   publish:
     name: Publish
@@ -191,7 +196,7 @@ jobs:
       - name: Checksums
         run: |
           cd artifacts
-          rm -f shot.png
+          find . -mindepth 2 -type f && { echo "::error::a package artifact kept a folder structure"; exit 1; }
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
       - name: Attach to the release
