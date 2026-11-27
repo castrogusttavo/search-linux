@@ -28,7 +28,9 @@ use crate::{omnibox, palette::metrics, shield, store};
 
 mod downloads;
 mod find;
+mod import_ui;
 mod items;
+mod page_tools;
 mod layout;
 mod passwords;
 mod preferences;
@@ -126,6 +128,8 @@ pub struct Browser {
     vault_used: Cell<Instant>,
     vault_busy: Cell<bool>,
     permissions: RefCell<Permissions>,
+    /// Tabs whose page is showing a translation.
+    translated: RefCell<std::collections::HashSet<u64>>,
     fill_box: gtk::Box,
     fill_list: Rc<ItemList>,
     /// The tab last in front in each space, to come back to.
@@ -374,6 +378,7 @@ impl Browser {
             vault_used: Cell::new(Instant::now()),
             vault_busy: Cell::new(false),
             permissions: RefCell::new(store::load("permissions")),
+            translated: RefCell::new(std::collections::HashSet::new()),
             fill_box,
             fill_list,
             last_in_space: RefCell::new(HashMap::new()),
@@ -816,6 +821,8 @@ impl Browser {
         add("new-space", &["<Ctrl><Alt>S"], Rc::new(|b| b.new_space()));
         add("space-rename", &[], Rc::new(|b| b.rename_space(b.menu_space.get())));
         add("space-delete", &[], Rc::new(|b| b.delete_space(b.menu_space.get())));
+        add("outline", &["<Ctrl><Shift>O"], Rc::new(|b| b.open_outline()));
+        add("translate", &["<Ctrl><Shift>Y"], Rc::new(|b| b.translate_page()));
         add("zoom-in", &["<Ctrl>plus", "<Ctrl>equal"], Rc::new(|b| b.zoom(Some(0.1))));
         add("zoom-out", &["<Ctrl>minus"], Rc::new(|b| b.zoom(Some(-0.1))));
         add("zoom-reset", &["<Ctrl>0"], Rc::new(|b| b.zoom(None)));
@@ -1381,6 +1388,7 @@ impl Browser {
                 if event == webkit6::LoadEvent::Started {
                     if let (Some(b), Some(uri)) = (weak.upgrade(), v.uri()) {
                         b.tune_shield(id, &uri);
+                        b.translated.borrow_mut().remove(&id);
                     }
                 }
                 if event == webkit6::LoadEvent::Committed {

@@ -35,6 +35,20 @@ impl Bookmarks {
         }
     }
 
+    /// Bookmarks from elsewhere: the ones not already kept are added.
+    /// Returns how many were.
+    pub fn merge(&mut self, marks: &[(String, String, u64)]) -> usize {
+        let mut added = 0;
+        for (url, title, when) in marks {
+            if self.contains(url) {
+                continue;
+            }
+            self.items.push(Bookmark { url: url.clone(), title: title.clone(), added: *when });
+            added += 1;
+        }
+        added
+    }
+
     /// Newest first; every word typed must be in the address or the title.
     pub fn search(&self, query: &str) -> Vec<&Bookmark> {
         let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
@@ -63,6 +77,19 @@ mod tests {
         assert!(b.contains("https://a.com"));
         assert!(!b.toggle("https://a.com", "A", 2));
         assert!(b.items.is_empty());
+    }
+
+    #[test]
+    fn merging_skips_what_is_kept_and_counts_the_rest() {
+        let mut b = Bookmarks::default();
+        b.toggle("https://a.com/", "A", 1);
+        let added = b.merge(&[
+            ("https://a.com".into(), "A again".into(), 5),
+            ("https://b.com/".into(), "B".into(), 6),
+            ("https://b.com/".into(), "B twice".into(), 7),
+        ]);
+        assert_eq!(added, 1);
+        assert_eq!(b.items.len(), 2);
     }
 
     #[test]

@@ -57,6 +57,37 @@ impl History {
         }
     }
 
+    /// Pages from elsewhere (another browser's history): added where new,
+    /// and where already known their visits are added and the later time kept.
+    /// Returns how many were new.
+    pub fn merge(&mut self, pages: &[(String, String, u32, u64)]) -> usize {
+        let mut added = 0;
+        for (url, title, visits, last) in pages {
+            if !remembers(url) {
+                continue;
+            }
+            let url = without_fragment(url);
+            match self.visits.iter_mut().find(|v| v.url == url) {
+                Some(v) => {
+                    v.count = v.count.saturating_add(*visits);
+                    v.last = v.last.max(*last);
+                    if v.title.is_empty() {
+                        v.title = title.clone();
+                    }
+                }
+                None => {
+                    self.visits.push(Visit { url: url.to_owned(), title: title.clone(), last: *last, count: *visits });
+                    added += 1;
+                }
+            }
+        }
+        if self.visits.len() > CAP {
+            self.visits.sort_by_key(|v| std::cmp::Reverse(v.last));
+            self.visits.truncate(CAP);
+        }
+        added
+    }
+
     /// Every word typed must be in the address or the title. Places you go
     /// often and lately come first; with nothing typed, the latest.
     pub fn search(&self, query: &str, limit: usize, now: u64) -> Vec<&Visit> {
@@ -112,6 +143,22 @@ mod tests {
         assert_eq!(v.count, 2);
         assert_eq!(v.title, "rust-lang/rust");
         assert_eq!(v.last, 101 * DAY);
+    }
+
+    #[test]
+    fn merging_adds_new_pages_and_combines_known_ones() {
+        let mut h = filled();
+        let before = h.visits.len();
+        let added = h.merge(&[
+            ("https://example.com/".into(), "Example Domain".into(), 5, 50 * DAY),
+            ("https://brand-new.example/".into(), "New".into(), 2, 60 * DAY),
+            ("about:blank".into(), "x".into(), 1, 1),
+        ]);
+        assert_eq!(added, 1);
+        assert_eq!(h.visits.len(), before + 1);
+        let known = h.visits.iter().find(|v| v.url == "https://example.com/").unwrap();
+        assert_eq!(known.count, 6, "visits add up");
+        assert_eq!(known.last, 101 * DAY, "the later visit is kept");
     }
 
     #[test]

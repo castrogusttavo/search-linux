@@ -2,6 +2,7 @@ mod browser;
 mod bookmarks;
 mod curtain;
 mod history;
+mod import;
 mod omnibox;
 mod permissions;
 mod palette;
@@ -11,6 +12,7 @@ mod session;
 mod space;
 mod shield;
 mod store;
+mod translate;
 mod vault;
 mod wall;
 

@@ -76,6 +76,13 @@ pub struct Settings {
     /// Fill a login by itself when the vault is open and the site has one
     /// account saved. With several, they are offered, never guessed.
     pub autofill: bool,
+    /// A LibreTranslate-compatible server for translating pages. Empty until
+    /// one is chosen: until then nothing is ever sent anywhere.
+    pub translate_url: String,
+    /// The language to translate into; empty means the desktop's.
+    pub translate_to: String,
+    /// The server the person agreed to send page text to.
+    pub translate_consent: String,
 }
 
 impl Default for Settings {
@@ -89,6 +96,9 @@ impl Default for Settings {
             shield_paused: Vec::new(),
             awake: Vec::new(),
             autofill: true,
+            translate_url: String::new(),
+            translate_to: String::new(),
+            translate_consent: String::new(),
         }
     }
 }
@@ -196,6 +206,9 @@ mod tests {
             shield_paused: vec!["a.com".into()],
             awake: vec!["b.com".into()],
             autofill: false,
+            translate_url: "http://localhost:5000".into(),
+            translate_to: "pt".into(),
+            translate_consent: String::new(),
         };
         let back: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
         assert_eq!(s, back);
