@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::store;
+use crate::wall::Wall;
 
 /// Light, dark, or whatever the system is doing.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -17,6 +18,24 @@ pub enum Look {
     Dark,
     #[default]
     System,
+}
+
+/// Where the tabs are: down the left, or across the top.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Layout {
+    #[default]
+    Sidebar,
+    Top,
+}
+
+impl Layout {
+    pub fn other(self) -> Layout {
+        match self {
+            Layout::Sidebar => Layout::Top,
+            Layout::Top => Layout::Sidebar,
+        }
+    }
 }
 
 /// How soon tabs sleep: what someone decides is how much a waking tab bothers
@@ -44,6 +63,9 @@ impl SleepPace {
 #[serde(default)]
 pub struct Settings {
     pub look: Look,
+    pub layout: Layout,
+    /// Behind the blank tab.
+    pub wall: Wall,
     pub sleep: SleepPace,
     /// On unless somebody said otherwise.
     pub shield: bool,
@@ -60,6 +82,8 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             look: Look::System,
+            layout: Layout::Sidebar,
+            wall: Wall::default(),
             sleep: SleepPace::Normal,
             shield: true,
             shield_paused: Vec::new(),
@@ -140,6 +164,15 @@ mod tests {
     }
 
     #[test]
+    fn the_layout_defaults_to_the_sidebar_and_flips() {
+        assert_eq!(Settings::default().layout, Layout::Sidebar);
+        assert_eq!(Layout::Sidebar.other(), Layout::Top);
+        assert_eq!(Layout::Top.other(), Layout::Sidebar);
+        let old: Settings = serde_json::from_str(r#"{"look":"dark"}"#).unwrap();
+        assert_eq!(old.layout, Layout::Sidebar);
+    }
+
+    #[test]
     fn autofill_is_on_unless_turned_off() {
         assert!(Settings::default().autofill);
         let old: Settings = serde_json::from_str(r#"{"shield":true}"#).unwrap();
@@ -156,6 +189,8 @@ mod tests {
     fn round_trips() {
         let s = Settings {
             look: Look::Light,
+            layout: Layout::Top,
+            wall: Wall::default(),
             sleep: SleepPace::Sooner,
             shield: false,
             shield_paused: vec!["a.com".into()],

@@ -39,6 +39,7 @@ const TINTS: [(u8, u8, u8); 8] = [
 ];
 
 pub fn css(dim: bool) -> String {
+    let wall = crate::wall::css(&crate::settings::get().wall, dim);
     let ground = grey(1.0, 0.11, dim);
     let ink = grey(0.09, 0.93, dim);
     let hairline = grey(0.91, 0.20, dim);
@@ -189,6 +190,46 @@ entry.field-entry > text {{ min-height: 22px; }}
 .pair > separator {{ min-width: 1px; background-color: {hairline}; background-image: none; }}
 .pane-live {{ outline: 1px solid {ink_soft}; outline-offset: -1px; }}
 
+/* ---- tabs across the top ------------------------------------------------ */
+
+.topbar {{
+  background-color: {ground};
+  border-bottom: 1px solid {hairline};
+  min-height: 40px;
+  padding: 0 8px 0 10px;
+}}
+.topbar .lights {{ margin: 14px 6px 14px 0; }}
+.topbar .pins {{ margin: 0 4px 0 6px; }}
+.topbar .gear {{ margin: 0 2px; }}
+.topbar .space-bar {{ margin: 0 4px 0 0; }}
+.strip {{ padding: 5px 0; }}
+.tab-pill {{
+  min-height: 28px;
+  padding: 0 7px 0 11px;
+  border-radius: 9px;
+  border: none;
+  box-shadow: none;
+  background-image: none;
+  background: none;
+  color: {muted};
+  font-size: 12.5px;
+}}
+.tab-pill:hover {{ background-color: {hover}; }}
+.tab-pill.live {{ background-color: {wash}; color: {ink}; }}
+.tab-pill:hover .tab-close, .tab-pill.live .tab-close {{ opacity: 1; }}
+.top-plus {{
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0;
+  margin-left: 4px;
+  border-radius: 8px;
+  border: none;
+  box-shadow: none;
+  background: none;
+  color: {faint};
+}}
+.top-plus:hover {{ color: {muted}; background-color: {hover}; }}
+
 /* ---- spaces ----------------------------------------------------------- */
 
 .space-bar {{ margin: 4px 6px 10px 0; }}
@@ -214,6 +255,8 @@ entry.field-entry > text {{ min-height: 22px; }}
 }}
 .space-add:hover {{ color: {muted}; }}
 {washes}
+
+{wall}
 
 /* ---- pins and the gear ---------------------------------------------- */
 
@@ -292,4 +335,39 @@ row.item:selected {{ background-color: {wash}; }}
 entry.field-entry > text > placeholder {{ color: {faint}; }}
 "#
     )
+}
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+thread_local! {
+    static PROVIDER: RefCell<Option<Rc<gtk::CssProvider>>> = const { RefCell::new(None) };
+}
+
+/// The frame's colours follow the system, and change with it.
+pub fn install() {
+    let provider = Rc::new(gtk::CssProvider::new());
+    PROVIDER.with(|p| *p.borrow_mut() = Some(provider.clone()));
+    let manager = adw::StyleManager::default();
+    // Light, dark, or the system's own (dev: `SEARCH_LOOK=light|dark`).
+    match std::env::var("SEARCH_LOOK").as_deref() {
+        Ok("light") => manager.set_color_scheme(adw::ColorScheme::ForceLight),
+        Ok("dark") => manager.set_color_scheme(adw::ColorScheme::ForceDark),
+        _ => crate::browser::apply_look(crate::settings::get().look),
+    }
+    reload();
+    manager.connect_dark_notify(|_| reload());
+
+    if let Some(display) = gtk::gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(&display, &*provider, gtk::STYLE_PROVIDER_PRIORITY_USER);
+    }
+}
+
+/// The style again from the current settings: after a wall or a look changes.
+pub fn reload() {
+    PROVIDER.with(|p| {
+        if let Some(provider) = p.borrow().as_ref() {
+            provider.load_from_string(&css(adw::StyleManager::default().is_dark()));
+        }
+    });
 }

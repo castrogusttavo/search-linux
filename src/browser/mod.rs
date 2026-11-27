@@ -23,12 +23,13 @@ use crate::session::{Session, TabState};
 use crate::permissions::{self, Permissions};
 use crate::space::{self, Space};
 use crate::vault::Vault;
-use crate::settings;
+use crate::settings::{self, Layout};
 use crate::{omnibox, palette::metrics, shield, store};
 
 mod downloads;
 mod find;
 mod items;
+mod layout;
 mod passwords;
 mod preferences;
 pub use preferences::apply_look;
@@ -66,6 +67,10 @@ struct Tab {
     view: Option<WebView>,
     content: Option<webkit6::UserContentManager>,
     row: gtk::ListBoxRow,
+    /// Its place in the strip across the top; the body lives here or in `row`.
+    pill: gtk::Button,
+    /// Mark, title and close button.
+    body: gtk::Box,
     label: gtk::Label,
     mark: gtk::Stack,
     icon: gtk::Image,
@@ -84,6 +89,14 @@ pub struct Browser {
     list: gtk::ListBox,
     pins: gtk::FlowBox,
     stack: gtk::Stack,
+    layout: Cell<Layout>,
+    /// Where the tabs and controls go in either layout.
+    handle: gtk::WindowHandle,
+    lights: gtk::Box,
+    bottom: gtk::Box,
+    top_bar: gtk::Box,
+    top_lights: gtk::Box,
+    strip: gtk::Box,
     tabs: RefCell<Vec<Tab>>,
     current: Cell<Option<u64>>,
     next_id: Cell<u64>,
@@ -198,6 +211,7 @@ impl Browser {
         }
         let handle = gtk::WindowHandle::new();
         handle.set_child(Some(&lights));
+        let top_lights = gtk::Box::new(gtk::Orientation::Horizontal, 0);
 
         let tabs = gtk::Box::new(gtk::Orientation::Vertical, 0);
         tabs.append(&list);
@@ -245,7 +259,10 @@ impl Browser {
         column.append(&bottom);
 
         let stack = gtk::Stack::builder().hexpand(true).vexpand(true).build();
-        stack.add_named(&gtk::Box::new(gtk::Orientation::Vertical, 0), Some(BLANK));
+        // The blank tab's page: the wall, if one was chosen, is its background.
+        let blank_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        blank_page.add_css_class("wall");
+        stack.add_named(&blank_page, Some(BLANK));
 
         let overlay = gtk::Overlay::new();
         overlay.set_child(Some(&stack));
@@ -266,6 +283,32 @@ impl Browser {
         let find = FindBar::new();
         overlay.add_overlay(&find.root);
 
+        // The strip across the top, for the other layout: pills for tabs, a
+        // plus, and the controls that live at the foot of the column otherwise.
+        let strip = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        strip.add_css_class("strip");
+        strip.set_halign(gtk::Align::Start);
+        strip.set_hexpand(false);
+        let strip_scroll = gtk::ScrolledWindow::builder()
+            .hexpand(true)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .hscrollbar_policy(gtk::PolicyType::External)
+            .child(&strip)
+            .build();
+        let top_plus = gtk::Button::from_icon_name("list-add-symbolic");
+        top_plus.add_css_class("top-plus");
+        top_plus.set_tooltip_text(Some("New tab"));
+        top_plus.set_action_name(Some("win.new-tab"));
+        top_plus.set_valign(gtk::Align::Center);
+        let top_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        top_bar.add_css_class("topbar");
+        top_bar.append(&top_lights);
+        top_bar.append(&strip_scroll);
+        top_bar.append(&top_plus);
+        top_bar.set_visible(false);
+        let top_handle = gtk::WindowHandle::new();
+        top_handle.set_child(Some(&top_bar));
+
         let paned = gtk::Paned::builder()
             .orientation(gtk::Orientation::Horizontal)
             .start_child(&column)
@@ -276,8 +319,12 @@ impl Browser {
             .position(metrics::SIDE)
             .build();
 
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.append(&top_handle);
+        paned.set_vexpand(true);
+        root.append(&paned);
         let toasts = adw::ToastOverlay::new();
-        toasts.set_child(Some(&paned));
+        toasts.set_child(Some(&root));
 
         let window = adw::ApplicationWindow::builder()
             .application(app)
@@ -295,6 +342,13 @@ impl Browser {
             list,
             pins,
             stack,
+            layout: Cell::new(Layout::Sidebar),
+            handle,
+            lights,
+            bottom,
+            top_bar,
+            top_lights,
+            strip,
             tabs: RefCell::new(Vec::new()),
             current: Cell::new(None),
             next_id: Cell::new(1),
@@ -332,6 +386,7 @@ impl Browser {
         browser.wire_field();
         browser.wire_list();
         browser.install_actions(app);
+        browser.apply_layout(settings::get().layout);
         browser.refresh_space_bar();
         browser.apply_space();
         browser.wire_offers();
@@ -662,7 +717,7 @@ impl Browser {
         add("next-tab", &["<Ctrl>Tab", "<Ctrl><Shift>bracketright", "<Ctrl><Shift>braceright"], Rc::new(|b| b.step_tab(1)));
         add("prev-tab", &["<Ctrl><Shift>Tab", "<Ctrl><Shift>bracketleft", "<Ctrl><Shift>braceleft"], Rc::new(|b| b.step_tab(-1)));
         add("toggle-sidebar", &["<Ctrl>S"], Rc::new(|b| {
-            b.column.set_visible(!b.column.is_visible());
+            b.fold_tabs();
         }));
         add("escape", &["Escape"], Rc::new(|b| {
             if b.find.is_open() {
@@ -721,6 +776,7 @@ impl Browser {
                 b.find.open(&v);
             }
         }));
+        add("layout", &["<Ctrl><Shift>S"], Rc::new(|b| b.toggle_layout()));
         add("pin-tab", &["<Ctrl><Shift>P"], Rc::new(|b| {
             if let Some(id) = b.current.get() {
                 let pinned = b.tabs.borrow().iter().any(|t| t.id == id && t.pinned);
@@ -913,6 +969,21 @@ impl Browser {
         self.list.append(&row);
         self.wire_row(&row, id);
 
+        // The same tab as a pill, for the strip across the top.
+        let pill = gtk::Button::new();
+        pill.set_hexpand(false);
+        pill.set_halign(gtk::Align::Start);
+        pill.add_css_class("tab-pill");
+        pill.set_size_request(168, -1);
+        let this = Rc::downgrade(self);
+        pill.connect_clicked(move |_| {
+            if let Some(b) = this.upgrade() {
+                b.select(id);
+            }
+        });
+        self.wire_row(&pill, id);
+        self.strip.append(&pill);
+
         self.tabs.borrow_mut().push(Tab {
             id,
             url: url.to_owned(),
@@ -928,6 +999,8 @@ impl Browser {
             view: None,
             content: None,
             row,
+            pill,
+            body: content.clone(),
             label,
             mark,
             icon,
@@ -935,6 +1008,12 @@ impl Browser {
             last_seen: Instant::now(),
             scroll: (0.0, 0.0),
         });
+        {
+            let tabs = self.tabs.borrow();
+            if let Some(t) = tabs.last() {
+                self.place_body(t);
+            }
+        }
         self.touch();
         id
     }
@@ -989,6 +1068,7 @@ impl Browser {
             self.list.select_row(Some(&row));
         }
         self.sync_pins();
+        self.sync_pills();
 
         self.asking.set(false);
         if url.is_empty() && !has_view {
@@ -1034,6 +1114,9 @@ impl Browser {
             self.menu.unparent();
         }
         self.list.remove(&tab.row);
+        if tab.pill.parent().is_some() {
+            self.strip.remove(&tab.pill);
+        }
         if let Some(view) = &tab.view {
             self.stack.remove(view);
         }
@@ -1089,7 +1172,7 @@ impl Browser {
     }
 
     fn focus_address(&self) {
-        self.column.set_visible(true);
+        self.unfold_tabs();
         self.asking.set(true);
         self.field.set_visible(true);
         self.entry.grab_focus();
@@ -1237,7 +1320,6 @@ impl Browser {
         // up to the browser: a type it can't display, or a server that says
         // the response is an attachment.
         view.connect_decide_policy({
-            let weak = weak.clone();
             move |_, decision, kind| {
             if kind != webkit6::PolicyDecisionType::Response {
                 return false;
@@ -1622,7 +1704,7 @@ impl Browser {
         let current = self.space.get();
         for t in self.tabs.borrow().iter() {
             let here = t.space == current;
-            t.row.set_visible(here && !t.pinned);
+            self.show_tab_widgets(t);
             if let Some(child) = t.tile.as_ref().and_then(|tile| tile.parent()) {
                 child.set_visible(here);
             }
@@ -1815,11 +1897,11 @@ impl Browser {
 
     // ---- the row: context menu and dragging --------------------------------
 
-    fn wire_row(self: &Rc<Self>, row: &gtk::ListBoxRow, id: u64) {
+    fn wire_row(self: &Rc<Self>, row: &impl IsA<gtk::Widget>, id: u64) {
         // Right-click: a short menu for that tab.
         let click = gtk::GestureClick::builder().button(3).build();
         let this = Rc::downgrade(self);
-        let target = row.clone();
+        let target = row.clone().upcast::<gtk::Widget>();
         click.connect_pressed(move |_, _, x, y| {
             let Some(b) = this.upgrade() else { return };
             b.menu_tab.set(id);
@@ -1890,6 +1972,7 @@ impl Browser {
         };
         self.list.remove(&row);
         self.list.insert(&row, index);
+        self.sync_pills();
         if self.current.get() == Some(from) && row.is_visible() {
             self.list.select_row(Some(&row));
         }
@@ -1899,7 +1982,7 @@ impl Browser {
     // ---- pins -------------------------------------------------------------
 
     fn set_pinned(self: &Rc<Self>, id: u64, pinned: bool) {
-        let (row, letter_of, was) = {
+        let (_row, letter_of, was) = {
             let tabs = self.tabs.borrow();
             let Some(t) = tabs.iter().find(|t| t.id == id) else { return };
             (t.row.clone(), omnibox::initial_for(&t.url), t.pinned)
@@ -1917,7 +2000,6 @@ impl Browser {
                 }
             });
             self.pins.append(&tile);
-            row.set_visible(false);
             if let Some(t) = self.tabs.borrow_mut().iter_mut().find(|t| t.id == id) {
                 t.pinned = true;
                 t.tile = Some(tile);
@@ -1932,7 +2014,9 @@ impl Browser {
                     self.pins.remove(&child);
                 }
             }
-            row.set_visible(true);
+        }
+        if let Some(t) = self.tabs.borrow().iter().find(|t| t.id == id) {
+            self.show_tab_widgets(t);
         }
         self.sync_pins();
         self.touch();
@@ -2095,7 +2179,11 @@ impl Browser {
     /// A page's video full screen: the whole window, nothing else showing.
     fn set_page_fullscreen(&self, on: bool) {
         self.window.set_fullscreened(on);
-        self.column.set_visible(!on);
+        if self.layout.get() == Layout::Top {
+            self.top_bar.set_visible(!on);
+        } else {
+            self.column.set_visible(!on);
+        }
     }
 
     /// What sites were allowed or blocked, to take any of it back.
