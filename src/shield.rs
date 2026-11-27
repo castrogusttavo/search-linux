@@ -217,6 +217,9 @@ pub struct Shield {
     /// telling a person about, rather than failing the quiet way a missing ad
     /// is quiet.
     pub trouble: RefCell<Option<String>>,
+    /// YouTube's scripts, made once and shared by every page, so exactly
+    /// these can be taken out again without touching anyone else's.
+    scripts: Vec<UserScript>,
 }
 
 thread_local! {
@@ -239,6 +242,7 @@ impl Shield {
             waiting: RefCell::new(Vec::new()),
             held: RefCell::new(Vec::new()),
             trouble: RefCell::new(None),
+            scripts: youtube_scripts(),
         }
     }
 
@@ -293,10 +297,18 @@ impl Shield {
     }
 
     /// Every page's content manager asks for it; whoever asks before it is
-    /// ready is remembered.
+    /// ready is remembered. Honours the setting: with the blocker off, nothing.
     pub fn protect(&self, manager: &UserContentManager) {
         if !crate::settings::get().shield {
             return;
+        }
+        self.attach(manager);
+    }
+
+    /// The list and the scripts onto a page's content manager.
+    fn attach(&self, manager: &UserContentManager) {
+        for script in &self.scripts {
+            manager.add_script(script);
         }
         match &*self.filter.borrow() {
             Some(filter) => manager.add_filter(filter),
@@ -304,16 +316,23 @@ impl Shield {
         }
     }
 
+    /// Takes exactly what `attach` put there: not the page's other scripts
+    /// (the password vault's, for one).
+    pub fn detach(&self, manager: &UserContentManager) {
+        for script in &self.scripts {
+            manager.remove_script(script);
+        }
+        if let Some(filter) = &*self.filter.borrow() {
+            manager.remove_filter(filter);
+        }
+    }
+
     /// Switched on or off for pages that are already open.
     pub fn apply(&self, managers: &[UserContentManager], on: bool) {
         for manager in managers {
-            manager.remove_all_filters();
-            manager.remove_all_scripts();
+            self.detach(manager);
             if on {
-                self.protect(manager);
-                for script in youtube_scripts() {
-                    manager.add_script(&script);
-                }
+                self.attach(manager);
             }
         }
     }

@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.0.4
+
+Passwords, and what a browser needs to be the one you open links in.
+
+**Added**
+- **Passwords**, in a vault of their own: one encrypted file (`vault.bin`),
+  opened with a master password you choose. Argon2id stretches the password
+  (64 MiB, three passes) into the key; XChaCha20-Poly1305 seals the sign-ins
+  with a fresh nonce at every save, and the file's header is authenticated, so
+  changing a cost parameter to make guessing cheaper fails like a wrong password.
+  A form sent with a password in it offers to save it; a password field in use
+  offers the accounts for that site, and nothing is ever filled on its own;
+  `Ctrl+Alt+L` lists them (Enter copies, and the clipboard is cleared after 30
+  seconds; Delete removes). Only secure pages (and this machine's own) are
+  offered or saved from, and a sign-in is only ever offered to the exact host it
+  was saved for. The vault locks itself after 15 minutes. Settings can lock it
+  and change the master password. See `src/vault.rs` for what this does and does
+  not protect against.
+- Site permissions: a page asking for the camera, microphone, screen, location
+  or notifications asks you once per site; Settings lists them to flip or forget.
+  Notifications you allow are shown by the desktop.
+- Open as the default browser: links and files from other programs, and
+  `search URL`, open a tab in the running window.
+- Zoom (`Ctrl+=`, `Ctrl+-`, `Ctrl+0`), print (`Ctrl+P`), and a page's video
+  full screen takes the whole window.
+- In a tab's menu: don't block ads on this site (for the sites the blocker
+  breaks), and keep this site awake (its tabs never sleep).
+
+**Fixed**
+- Switching the ad blocker off in Settings also removed the password vault's
+  page script; it now removes only its own.
+- A second `search` no longer opens a second window.
+
+**Not yet**: tabs across the top, themes and walls for the blank tab, the
+original's own Settings window, importing from other browsers, page translation
+and outline, Chrome extensions (WebKitGTK has no equivalent), sync.
+
 ## 0.0.3
 
 Rooms to keep things in, and two pages at once.

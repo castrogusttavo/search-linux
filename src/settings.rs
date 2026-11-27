@@ -47,11 +47,36 @@ pub struct Settings {
     pub sleep: SleepPace,
     /// On unless somebody said otherwise.
     pub shield: bool,
+    /// Sites the ad blocker is off for: the ones it broke.
+    pub shield_paused: Vec<String>,
+    /// Sites whose tabs never sleep.
+    pub awake: Vec<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { look: Look::System, sleep: SleepPace::Normal, shield: true }
+        Settings {
+            look: Look::System,
+            sleep: SleepPace::Normal,
+            shield: true,
+            shield_paused: Vec::new(),
+            awake: Vec::new(),
+        }
+    }
+}
+
+/// Adds `site` to a list, or takes it off if it is there. Returns whether it
+/// is on the list afterwards.
+pub fn toggle(list: &mut Vec<String>, site: &str) -> bool {
+    match list.iter().position(|s| s == site) {
+        Some(i) => {
+            list.remove(i);
+            false
+        }
+        None => {
+            list.push(site.to_owned());
+            true
+        }
     }
 }
 
@@ -102,8 +127,29 @@ mod tests {
     }
 
     #[test]
+    fn toggling_a_site_adds_and_removes_it() {
+        let mut list = Vec::new();
+        assert!(toggle(&mut list, "a.com"));
+        assert!(toggle(&mut list, "b.com"));
+        assert!(!toggle(&mut list, "a.com"));
+        assert_eq!(list, ["b.com"]);
+    }
+
+    #[test]
+    fn an_old_file_without_the_lists_still_loads() {
+        let s: Settings = serde_json::from_str(r#"{"shield":false}"#).unwrap();
+        assert!(!s.shield && s.shield_paused.is_empty() && s.awake.is_empty());
+    }
+
+    #[test]
     fn round_trips() {
-        let s = Settings { look: Look::Light, sleep: SleepPace::Sooner, shield: false };
+        let s = Settings {
+            look: Look::Light,
+            sleep: SleepPace::Sooner,
+            shield: false,
+            shield_paused: vec!["a.com".into()],
+            awake: vec!["b.com".into()],
+        };
         let back: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
         assert_eq!(s, back);
     }

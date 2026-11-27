@@ -20,6 +20,7 @@ use crate::bookmarks::Bookmarks;
 use crate::curtain::{self, Curtain};
 use crate::history::History;
 use crate::session::{Session, TabState};
+use crate::permissions::{self, Permissions};
 use crate::space::{self, Space};
 use crate::vault::Vault;
 use crate::settings;
@@ -46,6 +47,8 @@ struct Tab {
     title: String,
     /// Its own cookie jar, no history, nothing kept when it closes.
     private: bool,
+    /// Whether the ad blocker is on for the page it is showing.
+    shielded: bool,
     /// The other tab of its split pair: both pages show side by side.
     partner: Option<u64>,
     /// The space it is in.
@@ -109,6 +112,7 @@ pub struct Browser {
     vault: RefCell<Option<Vault>>,
     vault_used: Cell<Instant>,
     vault_busy: Cell<bool>,
+    permissions: RefCell<Permissions>,
     fill_box: gtk::Box,
     fill_list: Rc<ItemList>,
     /// The tab last in front in each space, to come back to.
@@ -315,6 +319,7 @@ impl Browser {
             vault: RefCell::new(None),
             vault_used: Cell::new(Instant::now()),
             vault_busy: Cell::new(false),
+            permissions: RefCell::new(store::load("permissions")),
             fill_box,
             fill_list,
             last_in_space: RefCell::new(HashMap::new()),
@@ -351,6 +356,13 @@ impl Browser {
             }
         } else if !self.restore() {
             self.new_tab("");
+        }
+    }
+
+    /// A link from outside (another program, the command line): a tab for it.
+    pub fn open_url(self: &Rc<Self>, text: &str) {
+        if let Some(url) = omnibox::resolve(text) {
+            self.new_tab(&url);
         }
     }
 
@@ -498,6 +510,11 @@ impl Browser {
                     }
                 }
                 "go" => this.navigate(&arg),
+                "shield-here" => {
+                    if let Some(id) = this.current.get() {
+                        this.toggle_shield_here(id);
+                    }
+                }
                 // Dev: keep a sign-in as if its toast's Save had been pressed
                 // (`host|user|password`), and pick an account to fill.
                 "vault-save" => {
@@ -743,6 +760,15 @@ impl Browser {
         add("new-space", &["<Ctrl><Alt>S"], Rc::new(|b| b.new_space()));
         add("space-rename", &[], Rc::new(|b| b.rename_space(b.menu_space.get())));
         add("space-delete", &[], Rc::new(|b| b.delete_space(b.menu_space.get())));
+        add("zoom-in", &["<Ctrl>plus", "<Ctrl>equal"], Rc::new(|b| b.zoom(Some(0.1))));
+        add("zoom-out", &["<Ctrl>minus"], Rc::new(|b| b.zoom(Some(-0.1))));
+        add("zoom-reset", &["<Ctrl>0"], Rc::new(|b| b.zoom(None)));
+        add("print", &["<Ctrl>P"], Rc::new(|b| {
+            if let Some(v) = b.current_view() {
+                webkit6::PrintOperation::new(&v).run_dialog(Some(&b.window));
+            }
+        }));
+        add("permissions", &[], Rc::new(|b| b.open_permissions()));
         add("passwords", &["<Ctrl><Alt>L"], Rc::new(|b| b.open_passwords()));
         add("vault-lock", &[], Rc::new(|b| b.lock_vault(true)));
         add("vault-change", &[], Rc::new(|b| b.change_master()));
@@ -759,6 +785,8 @@ impl Browser {
             b.split_current();
         }));
         add("menu-unsplit", &[], Rc::new(|b| b.unlink(b.menu_tab.get())));
+        add("menu-shield", &[], Rc::new(|b| b.toggle_shield_here(b.menu_tab.get())));
+        add("menu-awake", &[], Rc::new(|b| b.toggle_awake_here(b.menu_tab.get())));
         add("menu-pin", &[], Rc::new(|b| {
             let id = b.menu_tab.get();
             let pinned = b.tabs.borrow().iter().any(|t| t.id == id && t.pinned);
@@ -890,6 +918,7 @@ impl Browser {
             url: url.to_owned(),
             title: title.to_owned(),
             private,
+            shielded: false,
             partner: None,
             space: self.space.get(),
             had_page: false,
@@ -1116,11 +1145,13 @@ impl Browser {
         // Its own content manager, so the ad list can be taken off for a site
         // that it breaks without touching the others.
         let content = webkit6::UserContentManager::new();
-        shield::shared().protect(&content);
-        if settings::get().shield {
-            for script in shield::youtube_scripts() {
-                content.add_script(&script);
-            }
+        let host = self.tabs.borrow().iter().find(|t| t.id == id).and_then(|t| curtain::site_of(&t.url));
+        let shielded = !host.as_deref().is_some_and(|h| settings::get().shield_paused.iter().any(|p| p == h));
+        if shielded {
+            shield::shared().protect(&content);
+        }
+        if let Some(tab) = self.tabs.borrow_mut().iter_mut().find(|t| t.id == id) {
+            tab.shielded = shielded && settings::get().shield;
         }
         self.hide_things_on(&content);
         content.register_script_message_handler("vault", Some(passwords::VAULT_WORLD));
@@ -1226,9 +1257,50 @@ impl Browser {
             false
             }
         });
+        // A page asking to use something: asked once per site, and remembered.
+        view.connect_permission_request({
+            let weak = weak.clone();
+            move |_, request| {
+                let Some(b) = weak.upgrade() else { return false };
+                b.on_permission(id, request)
+            }
+        });
+        // Notifications the person allowed are shown by the desktop.
+        view.connect_show_notification({
+            let weak = weak.clone();
+            move |_, notification| {
+                let Some(b) = weak.upgrade() else { return false };
+                b.show_notification(notification);
+                true
+            }
+        });
+        // A video going full screen takes the whole window, and gives it back.
+        view.connect_enter_fullscreen({
+            let weak = weak.clone();
+            move |_| {
+                if let Some(b) = weak.upgrade() {
+                    b.set_page_fullscreen(true);
+                }
+                false
+            }
+        });
+        view.connect_leave_fullscreen({
+            let weak = weak.clone();
+            move |_| {
+                if let Some(b) = weak.upgrade() {
+                    b.set_page_fullscreen(false);
+                }
+                false
+            }
+        });
         view.connect_load_changed({
             let weak = weak.clone();
             move |v, event| {
+                if event == webkit6::LoadEvent::Started {
+                    if let (Some(b), Some(uri)) = (weak.upgrade(), v.uri()) {
+                        b.tune_shield(id, &uri);
+                    }
+                }
                 if event == webkit6::LoadEvent::Committed {
                     if let Some(b) = weak.upgrade() {
                         if let Some(t) = b.tabs.borrow_mut().iter_mut().find(|t| t.id == id) {
@@ -1760,6 +1832,11 @@ impl Browser {
                 model.append(Some("Split view"), Some("win.menu-split"));
             }
             model.append(Some("Duplicate"), Some("win.menu-duplicate"));
+            let site = b.tabs.borrow().iter().find(|t| t.id == id).and_then(|t| curtain::site_of(&t.url));
+            if let Some(site) = site {
+                let here = model_site_section(&site);
+                model.append_section(None, &here);
+            }
             model.append(Some("Copy address"), Some("win.menu-copy"));
             let close = gio::Menu::new();
             close.append(Some("Close other tabs"), Some("win.menu-close-others"));
@@ -1884,8 +1961,193 @@ impl Browser {
 
     /// The ad list on or off for every page already open, and for new ones.
     fn apply_shield(&self, on: bool) {
-        let managers: Vec<_> = self.tabs.borrow().iter().filter_map(|t| t.content.clone()).collect();
-        shield::shared().apply(&managers, on);
+        for tab in self.tabs.borrow_mut().iter_mut() {
+            let Some(content) = &tab.content else { continue };
+            let want = on && !Self::paused_here(&tab.url);
+            shield::shared().apply(std::slice::from_ref(content), want);
+            tab.shielded = want;
+        }
+    }
+
+    /// Whether the ad blocker is paused for the site this address is on.
+    fn paused_here(url: &str) -> bool {
+        curtain::site_of(url).is_some_and(|h| settings::get().shield_paused.contains(&h))
+    }
+
+    /// Before each page: the ad list goes on or off for the site the page is
+    /// heading to. A rule list is enforced from the moment it is added, so
+    /// doing this at the navigation makes "off for this site" true for the
+    /// whole page.
+    fn tune_shield(&self, id: u64, url: &str) {
+        let want = settings::get().shield && !Self::paused_here(url);
+        let mut tabs = self.tabs.borrow_mut();
+        let Some(tab) = tabs.iter_mut().find(|t| t.id == id) else { return };
+        if tab.shielded != want {
+            if let Some(content) = &tab.content {
+                shield::shared().apply(std::slice::from_ref(content), want);
+            }
+            tab.shielded = want;
+        }
+    }
+
+    /// The ad blocker off, or on again, for the site of a tab; the tab
+    /// reloads to show the difference.
+    fn toggle_shield_here(&self, id: u64) {
+        let Some(site) = self.tabs.borrow().iter().find(|t| t.id == id).and_then(|t| curtain::site_of(&t.url)) else {
+            return;
+        };
+        let mut off = false;
+        settings::update(|s| off = settings::toggle(&mut s.shield_paused, &site));
+        let affected: Vec<(u64, String, Option<WebView>)> = self
+            .tabs
+            .borrow()
+            .iter()
+            .filter(|t| curtain::site_of(&t.url).as_deref() == Some(site.as_str()))
+            .map(|t| (t.id, t.url.clone(), t.view.clone()))
+            .collect();
+        for (tab, url, view) in affected {
+            self.tune_shield(tab, &url);
+            if let Some(view) = view {
+                view.reload();
+            }
+        }
+        self.toast(&if off { format!("Ads on {site}: no longer blocked") } else { format!("Ads on {site}: blocked again") });
+    }
+
+    fn toggle_awake_here(&self, id: u64) {
+        let Some(site) = self.tabs.borrow().iter().find(|t| t.id == id).and_then(|t| curtain::site_of(&t.url)) else {
+            return;
+        };
+        let mut awake = false;
+        settings::update(|s| awake = settings::toggle(&mut s.awake, &site));
+        self.toast(&if awake { format!("{site} stays awake") } else { format!("{site} may sleep") });
+    }
+
+    // ---- what pages ask for -------------------------------------------------
+
+    /// Camera, microphone, screen, location, notifications: ask the person,
+    /// once for each site and kind. Anything else a page may ask for is
+    /// refused.
+    fn on_permission(self: &Rc<Self>, id: u64, request: &webkit6::PermissionRequest) -> bool {
+        let kind: &'static str = if let Some(media) = request.downcast_ref::<webkit6::UserMediaPermissionRequest>() {
+            permissions::media_kind(media.is_for_audio_device(), media.is_for_video_device())
+        } else if request.is::<webkit6::GeolocationPermissionRequest>() {
+            "your location"
+        } else if request.is::<webkit6::NotificationPermissionRequest>() {
+            "notifications"
+        } else {
+            request.deny();
+            return true;
+        };
+        let url = self.tabs.borrow().iter().find(|t| t.id == id).map(|t| t.url.clone()).unwrap_or_default();
+        let Some(site) = curtain::site_of(&url) else {
+            request.deny();
+            return true;
+        };
+        // Only a secure page, or this machine's own, may be given any of it.
+        if !crate::vault::fillable(&url) {
+            request.deny();
+            return true;
+        }
+        match self.permissions.borrow().get(&site, kind) {
+            Some(true) => {
+                request.allow();
+                return true;
+            }
+            Some(false) => {
+                request.deny();
+                return true;
+            }
+            None => {}
+        }
+        let dialog = adw::AlertDialog::new(
+            Some(&format!("{site} wants to use {kind}")),
+            Some("You can change this later in Site permissions."),
+        );
+        dialog.add_response("block", "Block");
+        dialog.add_response("allow", "Allow");
+        dialog.set_close_response("block");
+        dialog.set_default_response(Some("block"));
+        let request = request.clone();
+        let this = Rc::downgrade(self);
+        dialog.choose(Some(&self.window), gio::Cancellable::NONE, move |response| {
+            let allow = response == "allow";
+            if let Some(b) = this.upgrade() {
+                b.permissions.borrow_mut().set(&site, kind, allow);
+                store::save("permissions", &*b.permissions.borrow());
+            }
+            if allow {
+                request.allow();
+            } else {
+                request.deny();
+            }
+        });
+        true
+    }
+
+    fn show_notification(&self, notification: &webkit6::Notification) {
+        let Some(app) = self.window.application() else { return };
+        let note = gio::Notification::new(&notification.title().unwrap_or_default());
+        note.set_body(notification.body().as_deref());
+        app.send_notification(Some(&format!("page-{}", notification.id())), &note);
+    }
+
+    /// A page's video full screen: the whole window, nothing else showing.
+    fn set_page_fullscreen(&self, on: bool) {
+        self.window.set_fullscreened(on);
+        self.column.set_visible(!on);
+    }
+
+    /// What sites were allowed or blocked, to take any of it back.
+    fn open_permissions(self: &Rc<Self>) {
+        let this = Rc::downgrade(self);
+        let provider: items::Provider = Rc::new({
+            let this = this.clone();
+            move |q| {
+                let Some(b) = this.upgrade() else { return Vec::new() };
+                let q = q.to_lowercase();
+                let permissions = b.permissions.borrow();
+                permissions
+                    .all()
+                    .into_iter()
+                    .filter(|(site, kind, _)| q.is_empty() || site.contains(&q) || kind.contains(&q))
+                    .map(|(site, kind, allow)| Item {
+                        title: site.to_owned(),
+                        detail: format!("{} {kind}", if allow { "allowed" } else { "blocked" }),
+                        key: format!("{site}\u{1f}{kind}"),
+                    })
+                    .collect()
+            }
+        });
+        // Picking one flips it; Delete takes it back, to be asked again.
+        let pick: items::Pick = Rc::new({
+            let this = this.clone();
+            move |key| {
+                let (Some(b), Some((site, kind))) = (this.upgrade(), key.split_once('\u{1f}')) else { return };
+                let now = b.permissions.borrow().get(site, kind);
+                b.permissions.borrow_mut().set(site, kind, !now.unwrap_or(false));
+                store::save("permissions", &*b.permissions.borrow());
+                b.toast("Changed");
+            }
+        });
+        let remove: items::Pick = Rc::new(move |key| {
+            let (Some(b), Some((site, kind))) = (this.upgrade(), key.split_once('\u{1f}')) else { return };
+            b.permissions.borrow_mut().forget(site, kind);
+            store::save("permissions", &*b.permissions.borrow());
+        });
+        self.field.set_visible(false);
+        self.panel.open_deletable("Site permissions — Enter flips, Delete forgets", provider, pick, remove);
+    }
+
+    /// Zoom the page in front; `None` puts it back to 100%.
+    fn zoom(&self, by: Option<f64>) {
+        if let Some(view) = self.current_view() {
+            let level = match by {
+                Some(step) => (view.zoom_level() + step).clamp(0.3, 5.0),
+                None => 1.0,
+            };
+            view.set_zoom_level((level * 100.0).round() / 100.0);
+        }
     }
 
     // ---- hiding things ---------------------------------------------------
@@ -2221,6 +2483,7 @@ impl Browser {
             .tabs
             .borrow()
             .iter()
+            .filter(|t| !curtain::site_of(&t.url).is_some_and(|h| settings::get().awake.contains(&h)))
             .filter(|t| Some(t.id) != current && !t.private && !t.pinned && t.partner.is_none() && now.duration_since(t.last_seen) >= wait)
             .filter(|t| !self.tabs.borrow().iter().any(|o| o.id != t.id && o.group == t.group))
             .filter_map(|t| t.view.clone().map(|v| (t.id, t.last_seen, v)))
@@ -2328,4 +2591,24 @@ fn frugal_settings() -> webkit6::Settings {
         };
     }
     SETTINGS.with(|s| s.clone())
+}
+
+/// The menu entries about the site a tab is on: its ad blocker, and whether
+/// its tabs sleep.
+fn model_site_section(site: &str) -> gio::Menu {
+    let s = settings::get();
+    let section = gio::Menu::new();
+    if s.shield {
+        let paused = s.shield_paused.iter().any(|p| p == site);
+        section.append(
+            Some(if paused { "Block ads on this site again" } else { "Don't block ads on this site" }),
+            Some("win.menu-shield"),
+        );
+    }
+    let awake = s.awake.iter().any(|a| a == site);
+    section.append(
+        Some(if awake { "Let this site sleep" } else { "Keep this site awake" }),
+        Some("win.menu-awake"),
+    );
+    section
 }

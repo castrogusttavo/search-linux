@@ -37,13 +37,19 @@ cargo run                 # development
 | `Ctrl+Shift+B` bookmark · `Ctrl+Alt+B` bookmarks | `Ctrl+Y` history · `Ctrl+Shift+J` downloads |
 | `Ctrl+Shift+R` reading mode · `Ctrl+F` find | `Ctrl+Shift+H` hide something · `Ctrl+Shift+U` what is hidden |
 | `Ctrl+D` duplicate · `Ctrl+Shift+C` copy address · `Ctrl+Shift+V` paste and go | `Ctrl+Shift+P` pin · `Ctrl+Shift+N` private tab · `Ctrl+,` settings |
+| `Ctrl+Alt+L` passwords · `Ctrl+P` print | `Ctrl+=` `Ctrl+-` `Ctrl+0` zoom |
 | `F5` / `Ctrl+R` reload · `Ctrl+Alt+R` reload from origin | `Esc` puts away whatever is open |
 
 ## Where things are
 
 Small JSON files in `~/.local/share/search/` (tabs, history, bookmarks, hidden
-things, settings): readable by you, nowhere else. There is no server and no
-telemetry. Passwords are not stored yet.
+things, settings, site permissions): readable by you, nowhere else. There is no
+server and no telemetry. Passwords are in `vault.bin` in the same folder,
+encrypted with your master password (Argon2id, XChaCha20-Poly1305) and readable
+only by your user; the master password is never stored, so it can't be recovered.
+
+Set it as your default browser from your desktop's settings; the `.desktop` file
+in `packaging/` declares the web schemes.
 
 ## Testing without a screen
 

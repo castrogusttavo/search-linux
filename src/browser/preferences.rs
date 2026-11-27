@@ -79,12 +79,23 @@ pub fn show(parent: &adw::ApplicationWindow, on_shield: impl Fn(bool) + 'static)
     passwords.add(&lock);
     passwords.add(&change);
 
+    let sites = adw::ActionRow::builder()
+        .title("Site permissions…")
+        .subtitle("Camera, microphone, location and notifications that sites were allowed or blocked")
+        .activatable(true)
+        .build();
+    let window = parent.clone();
+    sites.connect_activated(move |_| {
+        let _ = gtk::prelude::WidgetExt::activate_action(&window, "win.permissions", None);
+    });
+
     let appearance = adw::PreferencesGroup::builder().title("Appearance").build();
     appearance.add(&look);
     let tabs = adw::PreferencesGroup::builder().title("Tabs").build();
     tabs.add(&sleep);
     let privacy = adw::PreferencesGroup::builder().title("Privacy").build();
     privacy.add(&shield);
+    privacy.add(&sites);
 
     let page = adw::PreferencesPage::new();
     page.add(&appearance);
