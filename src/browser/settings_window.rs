@@ -20,6 +20,15 @@ const PAGES: &[(&str, &str, &str)] = &[
     ("about", "About", "help-about-symbolic"),
 ];
 
+/// What Settings keeps while it is open: its window, and the panel and toasts
+/// that things opened from it use, so they appear over it.
+pub struct SettingsUi {
+    pub window: adw::Window,
+    pub panel: Rc<Panel>,
+    pub toasts: adw::ToastOverlay,
+    rail: gtk::ListBox,
+}
+
 pub fn apply_look(look: Look) {
     adw::StyleManager::default().set_color_scheme(match look {
         Look::Light => adw::ColorScheme::ForceLight,
@@ -164,6 +173,15 @@ pub(super) fn make_default() -> bool {
 
 impl Browser {
     pub(super) fn show_settings(self: &Rc<Self>, start: &str) {
+        // Already open: bring it forward, at the section asked for.
+        if let Some(ui) = self.settings_ui.borrow().as_ref() {
+            let at = PAGES.iter().position(|(n, ..)| *n == start).unwrap_or(1) as i32;
+            if let Some(r) = ui.rail.row_at_index(at) {
+                ui.rail.select_row(Some(&r));
+            }
+            ui.window.present();
+            return;
+        }
         let stack = gtk::Stack::new();
         stack.set_hexpand(true);
         stack.add_named(&self.page_new(), Some("new"));
@@ -229,7 +247,26 @@ impl Browser {
         both.append(&stack);
         let handle = gtk::WindowHandle::new();
         handle.set_child(Some(&both));
-        window.set_content(Some(&handle));
+        // Over the page of settings: what a section opens (the passwords, the
+        // permissions), and its notes, so none of it lands behind this window.
+        let panel = Panel::new();
+        let over = gtk::Overlay::new();
+        over.set_child(Some(&handle));
+        over.add_overlay(&panel.root);
+        let toasts = adw::ToastOverlay::new();
+        toasts.set_child(Some(&over));
+        window.set_content(Some(&toasts));
+        *self.settings_ui.borrow_mut() = Some(SettingsUi { window: window.clone(), panel, toasts, rail: rail.clone() });
+        let this = Rc::downgrade(self);
+        window.connect_close_request(move |_| {
+            if let Some(b) = this.upgrade() {
+                // Out of the way before it goes, so nothing holds it.
+                if let Some(ui) = b.settings_ui.borrow_mut().take() {
+                    ui.panel.close();
+                }
+            }
+            glib::Propagation::Proceed
+        });
         window.present();
     }
 
@@ -570,7 +607,7 @@ impl Browser {
             dialog.set_response_appearance("clear", adw::ResponseAppearance::Destructive);
             dialog.set_close_response("cancel");
             let y = Rc::downgrade(&x);
-            dialog.choose(Some(&x.window), gio::Cancellable::NONE, move |r| {
+            dialog.choose(Some(&x.dialog_parent()), gio::Cancellable::NONE, move |r| {
                 if r == "clear" {
                     if let Some(y) = y.upgrade() {
                         y.history.borrow_mut().clear();

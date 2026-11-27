@@ -31,6 +31,7 @@ mod find;
 mod import_ui;
 mod items;
 mod page_tools;
+mod pairs;
 mod layout;
 mod passwords;
 mod settings_window;
@@ -84,6 +85,20 @@ struct Tab {
     scroll: (f64, f64),
 }
 
+/// A tab's widgets, cloned (they are references) so they can be used with no
+/// borrow of the list of tabs held.
+struct Parts {
+    row: gtk::ListBoxRow,
+    pill: gtk::Button,
+    body: gtk::Box,
+}
+
+impl Tab {
+    fn clone_parts(&self) -> Parts {
+        Parts { row: self.row.clone(), pill: self.pill.clone(), body: self.body.clone() }
+    }
+}
+
 pub struct Browser {
     window: adw::ApplicationWindow,
     column: gtk::Box,
@@ -93,6 +108,17 @@ pub struct Browser {
     pins: gtk::FlowBox,
     stack: gtk::Stack,
     layout: Cell<Layout>,
+    /// The column is folded away; `peek` brings it out over the page.
+    folded: Cell<bool>,
+    peek: gtk::Revealer,
+    peek_zone: gtk::Box,
+    /// Where the three lights wait while the column is folded away.
+    fold_lights: gtk::Box,
+    /// Bumped whenever the pointer comes back, so a pending hide knows to stand down.
+    peek_gen: Cell<u32>,
+    /// A tab is being dragged: the column stays out so it can be dropped.
+    dragging: Cell<bool>,
+    paned: gtk::Paned,
     /// Where the tabs and controls go in either layout.
     handle: gtk::WindowHandle,
     lights: gtk::Box,
@@ -124,6 +150,12 @@ pub struct Browser {
     menu_space: Cell<u64>,
     /// The two-page areas of split tabs, by pair.
     panes: RefCell<HashMap<String, gtk::Paned>>,
+    /// The tab on the left of each pair, by pair.
+    pair_left: RefCell<HashMap<String, u64>>,
+    /// The row (or pill) a pair shares in the column: both bodies, side by side.
+    pair_boxes: RefCell<HashMap<String, gtk::Box>>,
+    /// Over the page while a tab is dragged: two halves to drop it on.
+    drop_layer: gtk::Box,
     /// Open only while in use: locks itself, and wipes its key.
     vault: RefCell<Option<Vault>>,
     vault_used: Cell<Instant>,
@@ -139,8 +171,11 @@ pub struct Browser {
     last_in_space: RefCell<HashMap<u64, u64>>,
     offers: Rc<ItemList>,
     offers_box: gtk::Box,
-    panel: Rc<Panel>,
+    main_panel: Rc<Panel>,
     find: Rc<FindBar>,
+    /// Settings, while it is open: its own panel and toasts, so what is opened
+    /// from there appears over it, not behind it.
+    settings_ui: RefCell<Option<settings_window::SettingsUi>>,
 }
 
 impl Browser {
@@ -273,6 +308,21 @@ impl Browser {
 
         let overlay = gtk::Overlay::new();
         overlay.set_child(Some(&stack));
+        // Dragging a tab over the page offers two halves to drop it on, to put
+        // it beside the page in front. Only there while a tab is being dragged:
+        // a web page would take the drop itself otherwise.
+        let drop_layer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        drop_layer.set_homogeneous(true);
+        drop_layer.set_visible(false);
+        for side in ["drop-left", "drop-right"] {
+            let zone = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            zone.add_css_class("drop-zone");
+            zone.add_css_class(side);
+            zone.set_hexpand(true);
+            zone.set_vexpand(true);
+            drop_layer.append(&zone);
+        }
+        overlay.add_overlay(&drop_layer);
         overlay.add_overlay(&field);
         let panel = Panel::new();
         overlay.add_overlay(&panel.root);
@@ -289,6 +339,36 @@ impl Browser {
         overlay.add_overlay(&fill_box);
         let find = FindBar::new();
         overlay.add_overlay(&find.root);
+
+        // The folded column comes out over the page from a thin zone at the left
+        // edge, as in Zen and Helium: nothing is resized, nothing is covered
+        // until the pointer asks for it.
+        let peek = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::SlideRight)
+            .transition_duration(160)
+            .halign(gtk::Align::Start)
+            .valign(gtk::Align::Fill)
+            .margin_start(8)
+            .margin_top(8)
+            .margin_bottom(8)
+            .visible(false)
+            .build();
+        let peek_zone = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        peek_zone.set_halign(gtk::Align::Start);
+        peek_zone.set_valign(gtk::Align::Fill);
+        peek_zone.set_width_request(8);
+        peek_zone.set_visible(false);
+        overlay.add_overlay(&peek_zone);
+        overlay.add_overlay(&peek);
+        // The lights stay in the page's corner while the column is folded.
+        let fold_lights = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        fold_lights.set_halign(gtk::Align::Start);
+        fold_lights.set_valign(gtk::Align::Start);
+        fold_lights.set_margin_start(12);
+        fold_lights.set_margin_top(0);
+        fold_lights.add_css_class("fold-lights");
+        fold_lights.set_visible(false);
+        overlay.add_overlay(&fold_lights);
 
         // The strip across the top, for the other layout: pills for tabs, a
         // plus, and the controls that live at the foot of the column otherwise.
@@ -357,6 +437,13 @@ impl Browser {
             pins,
             stack,
             layout: Cell::new(Layout::Sidebar),
+            folded: Cell::new(false),
+            peek,
+            peek_zone,
+            fold_lights,
+            peek_gen: Cell::new(0),
+            dragging: Cell::new(false),
+            paned,
             handle,
             lights,
             bottom,
@@ -384,6 +471,9 @@ impl Browser {
             space_bar,
             menu_space: Cell::new(0),
             panes: RefCell::new(HashMap::new()),
+            pair_left: RefCell::new(HashMap::new()),
+            pair_boxes: RefCell::new(HashMap::new()),
+            drop_layer,
             vault: RefCell::new(None),
             vault_used: Cell::new(Instant::now()),
             vault_busy: Cell::new(false),
@@ -395,14 +485,20 @@ impl Browser {
             last_in_space: RefCell::new(HashMap::new()),
             offers,
             offers_box,
-            panel,
+            main_panel: panel,
             find,
+            settings_ui: RefCell::new(None),
         });
 
         browser.wire_field();
         browser.wire_list();
         browser.install_actions(app);
         browser.apply_layout(settings::get().layout);
+        browser.wire_peek();
+        browser.wire_drop_zones();
+        if settings::get().folded && browser.layout.get() == Layout::Sidebar {
+            browser.fold_sidebar();
+        }
         browser.refresh_space_bar();
         browser.apply_space();
         browser.wire_offers();
@@ -466,10 +562,18 @@ impl Browser {
             .collect();
         // Pairs come back as pairs, with their pages built when one is shown.
         for (i, saved) in session.tabs.iter().enumerate() {
-            let partner = saved.partner.and_then(|j| ids.get(j).copied());
+            let other = saved.partner;
+            let partner = other.and_then(|j| ids.get(j).copied());
             if let (Some(a), Some(b)) = (ids.get(i).copied(), partner) {
                 if a != b && self.partner_of(a).is_none() && self.partner_of(b).is_none() {
-                    self.link(a, b);
+                    // Whichever was saved as the left page goes on the left; an
+                    // older file, which didn't say, has the earlier tab there.
+                    let other_left = other.and_then(|j| session.tabs.get(j)).is_some_and(|t| t.left);
+                    if other_left && !saved.left {
+                        self.link(b, a);
+                    } else {
+                        self.link(a, b);
+                    }
                 }
             }
         }
@@ -511,6 +615,9 @@ impl Browser {
                         pinned: t.pinned,
                         space: t.space,
                         partner: t.partner.and_then(position),
+                        left: t
+                            .partner
+                            .is_some_and(|p| self.pair_left.borrow().get(&Self::pair_key(t.id, p)) == Some(&t.id)),
                     })
                     .collect::<Vec<_>>(),
                 current,
@@ -581,6 +688,17 @@ impl Browser {
                     }
                 }
                 "go" => this.navigate(&arg),
+                // Dev: a tab (by its position) dropped on the page's left or right half.
+                "drop" => {
+                    let (n, side) = arg.split_once(',').unwrap_or((arg.as_str(), "right"));
+                    let id = n.parse::<usize>().ok().and_then(|n| this.tabs.borrow().get(n).map(|t| t.id));
+                    if let Some(id) = id {
+                        this.split_with(id, side == "right");
+                    }
+                }
+                // Dev: the pointer reaches the left edge / leaves the column.
+                "peek" => this.peek_enter(),
+                "peek-leave" => this.peek_leave(),
                 // Dev: open Settings at a section.
                 "settings" => this.show_settings(&arg),
                 "shield-here" => {
@@ -698,6 +816,11 @@ impl Browser {
         self.list.connect_row_selected(move |_, row| {
             let (Some(b), Some(row)) = (this.upgrade(), row) else { return };
             if let Ok(id) = row.widget_name().parse::<u64>() {
+                // The line a pair shares is the left page's: showing it for the
+                // right page being in front isn't a choice of the left one.
+                if b.current.get().is_some_and(|cur| b.display_id(cur) == id) {
+                    return;
+                }
                 b.select(id);
             }
         });
@@ -754,8 +877,8 @@ impl Browser {
                 }
                 return;
             }
-            if b.panel.is_open() {
-                b.panel.close();
+            if b.any_panel_open() {
+                b.close_panels();
                 b.sync_field();
                 if let Some(v) = b.current_view() {
                     v.grab_focus();
@@ -1008,6 +1131,31 @@ impl Browser {
         self.wire_row(&pill, id);
         self.strip.append(&pill);
 
+        // On a line shared by a pair, each half is its own tab: a click selects
+        // it, and a right-click is its menu. On its own line the row answers.
+        content.add_css_class("pane-body");
+        let pick = gtk::GestureClick::builder().button(1).build();
+        let this = Rc::downgrade(self);
+        pick.connect_pressed(move |g, _, _, _| {
+            let Some(b) = this.upgrade() else { return };
+            if b.partner_of(id).is_some() {
+                g.set_state(gtk::EventSequenceState::Claimed);
+                b.select(id);
+            }
+        });
+        content.add_controller(pick);
+        let menu = gtk::GestureClick::builder().button(3).build();
+        let this = Rc::downgrade(self);
+        let half = content.clone().upcast::<gtk::Widget>();
+        menu.connect_pressed(move |g, _, x, y| {
+            let Some(b) = this.upgrade() else { return };
+            if b.partner_of(id).is_some() {
+                g.set_state(gtk::EventSequenceState::Claimed);
+                b.popup_tab_menu(id, &half, x, y);
+            }
+        });
+        content.add_controller(menu);
+
         self.tabs.borrow_mut().push(Tab {
             id,
             url: url.to_owned(),
@@ -1052,7 +1200,7 @@ impl Browser {
                 self.tabs.borrow().iter().find(|t| t.id == id).map(|t| t.url.is_empty() && t.view.is_none())
             })
             .unwrap_or(true);
-        let shown = (blank || self.asking.get()) && !self.panel.is_open();
+        let shown = (blank || self.asking.get()) && !self.any_panel_open();
         self.field.set_visible(shown);
         if !shown {
             self.offers_box.set_visible(false);
@@ -1085,11 +1233,13 @@ impl Browser {
         self.stamp(Some(id));
         self.current.set(Some(id));
         // Re-enters through row-selected, which returns early now. A pinned
-        // tab has a tile, not a row, to show it is in front.
+        // tab has a tile, not a row, to show it is in front; a tab in a pair
+        // shows on the pair's shared line.
         if self.tabs.borrow().iter().any(|t| t.id == id && t.pinned) {
             self.list.unselect_all();
         } else {
-            self.list.select_row(Some(&row));
+            let shown = self.display_row(id).unwrap_or(row);
+            self.list.select_row(Some(&shown));
         }
         self.sync_pins();
         self.sync_pills();
@@ -1196,7 +1346,6 @@ impl Browser {
     }
 
     fn focus_address(&self) {
-        self.unfold_tabs();
         self.asking.set(true);
         self.field.set_visible(true);
         self.entry.grab_focus();
@@ -1607,8 +1756,10 @@ impl Browser {
     /// Where a page goes: in its pair's area, or the stack on its own.
     fn mount(&self, id: u64, view: &WebView) {
         if let Some(p) = self.partner_of(id) {
-            if let Some(paned) = self.panes.borrow().get(&Self::pair_key(id, p)) {
-                if id < p {
+            let key = Self::pair_key(id, p);
+            let on_left = self.pair_left.borrow().get(&key).is_some_and(|l| *l == id);
+            if let Some(paned) = self.panes.borrow().get(&key) {
+                if on_left {
                     paned.set_start_child(Some(view));
                 } else {
                     paned.set_end_child(Some(view));
@@ -1620,11 +1771,13 @@ impl Browser {
     }
 
     /// Two tabs become a pair; pages that exist move into the shared area.
+    /// `a` becomes the page on the left, `b` the one on the right.
     fn link(self: &Rc<Self>, a: u64, b: u64) {
         if a == b || self.partner_of(a).is_some() || self.partner_of(b).is_some() {
             return;
         }
         let key = Self::pair_key(a, b);
+        self.pair_left.borrow_mut().insert(key.clone(), a);
         let paned = gtk::Paned::builder()
             .orientation(gtk::Orientation::Horizontal)
             .resize_start_child(true)
@@ -1667,6 +1820,14 @@ impl Browser {
                 self.mount(id, &view);
             }
         }
+        // In the column the two share one line, side by side.
+        self.rebuild_pair_row(a);
+        for id in [a, b] {
+            if let Some(t) = self.tabs.borrow().iter().find(|t| t.id == id) {
+                self.show_tab_widgets(t);
+            }
+        }
+        self.sync_pills();
         self.touch();
     }
 
@@ -1675,6 +1836,7 @@ impl Browser {
         let Some(partner) = self.partner_of(id) else { return };
         let key = Self::pair_key(id, partner);
         let Some(paned) = self.panes.borrow_mut().remove(&key) else { return };
+        self.pair_left.borrow_mut().remove(&key);
         paned.set_start_child(None::<&gtk::Widget>);
         paned.set_end_child(None::<&gtk::Widget>);
         let views: Vec<(u64, Option<WebView>)> = {
@@ -1693,6 +1855,18 @@ impl Browser {
                 self.stack.add_named(&view, Some(&tab.to_string()));
             }
         }
+        // Each tab takes its own line in the column again.
+        if let Some(row) = self.pair_boxes.borrow_mut().remove(&key) {
+            layout::detach(&row);
+        }
+        for tab in [id, partner] {
+            if let Some(t) = self.tabs.borrow().iter().find(|t| t.id == tab) {
+                t.body.remove_css_class("focus");
+                self.place_body(t);
+                self.show_tab_widgets(t);
+            }
+        }
+        self.sync_pills();
         if let Some(front) = self.current.get() {
             self.show(front);
         }
@@ -1831,7 +2005,7 @@ impl Browser {
         dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
         dialog.set_extra_child(Some(&entry));
         let typed = entry.clone();
-        dialog.choose(Some(&self.window), gio::Cancellable::NONE, move |response| {
+        dialog.choose(Some(&self.dialog_parent()), gio::Cancellable::NONE, move |response| {
             if response == "ok" {
                 then(typed.text().to_string());
             }
@@ -1899,7 +2073,7 @@ impl Browser {
         dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
         dialog.set_close_response("cancel");
         let this = Rc::downgrade(self);
-        dialog.choose(Some(&self.window), gio::Cancellable::NONE, move |response| {
+        dialog.choose(Some(&self.dialog_parent()), gio::Cancellable::NONE, move |response| {
             let Some(b) = this.upgrade() else { return };
             if response != "delete" {
                 return;
@@ -1922,41 +2096,48 @@ impl Browser {
 
     // ---- the row: context menu and dragging --------------------------------
 
+    /// The menu for a tab, at a place in a widget (its row, its pill, or its
+    /// half of a shared line).
+    fn popup_tab_menu(self: &Rc<Self>, id: u64, target: &gtk::Widget, x: f64, y: f64) {
+        self.menu_tab.set(id);
+        let pinned = self.tabs.borrow().iter().any(|t| t.id == id && t.pinned);
+        let model = gio::Menu::new();
+        model.append(Some(if pinned { "Unpin tab" } else { "Pin tab" }), Some("win.menu-pin"));
+        if self.partner_of(id).is_some() {
+            model.append(Some("Separate split tabs"), Some("win.menu-unsplit"));
+        } else {
+            model.append(Some("Split view"), Some("win.menu-split"));
+        }
+        model.append(Some("Duplicate"), Some("win.menu-duplicate"));
+        let site = self.tabs.borrow().iter().find(|t| t.id == id).and_then(|t| curtain::site_of(&t.url));
+        if let Some(site) = site {
+            let here = model_site_section(&site);
+            model.append_section(None, &here);
+        }
+        model.append(Some("Copy address"), Some("win.menu-copy"));
+        let close = gio::Menu::new();
+        close.append(Some("Close other tabs"), Some("win.menu-close-others"));
+        close.append(Some("Close tab"), Some("win.menu-close"));
+        model.append_section(None, &close);
+        self.menu.set_menu_model(Some(&model));
+        if self.menu.parent().is_some() {
+            self.menu.unparent();
+        }
+        self.menu.set_parent(target);
+        self.menu.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        self.menu.set_has_arrow(false);
+        self.menu.popup();
+    }
+
     fn wire_row(self: &Rc<Self>, row: &impl IsA<gtk::Widget>, id: u64) {
         // Right-click: a short menu for that tab.
         let click = gtk::GestureClick::builder().button(3).build();
         let this = Rc::downgrade(self);
         let target = row.clone().upcast::<gtk::Widget>();
         click.connect_pressed(move |_, _, x, y| {
-            let Some(b) = this.upgrade() else { return };
-            b.menu_tab.set(id);
-            let pinned = b.tabs.borrow().iter().any(|t| t.id == id && t.pinned);
-            let model = gio::Menu::new();
-            model.append(Some(if pinned { "Unpin tab" } else { "Pin tab" }), Some("win.menu-pin"));
-            if b.partner_of(id).is_some() {
-                model.append(Some("Separate split tabs"), Some("win.menu-unsplit"));
-            } else {
-                model.append(Some("Split view"), Some("win.menu-split"));
+            if let Some(b) = this.upgrade() {
+                b.popup_tab_menu(id, &target, x, y);
             }
-            model.append(Some("Duplicate"), Some("win.menu-duplicate"));
-            let site = b.tabs.borrow().iter().find(|t| t.id == id).and_then(|t| curtain::site_of(&t.url));
-            if let Some(site) = site {
-                let here = model_site_section(&site);
-                model.append_section(None, &here);
-            }
-            model.append(Some("Copy address"), Some("win.menu-copy"));
-            let close = gio::Menu::new();
-            close.append(Some("Close other tabs"), Some("win.menu-close-others"));
-            close.append(Some("Close tab"), Some("win.menu-close"));
-            model.append_section(None, &close);
-            b.menu.set_menu_model(Some(&model));
-            if b.menu.parent().is_some() {
-                b.menu.unparent();
-            }
-            b.menu.set_parent(&target);
-            b.menu.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-            b.menu.set_has_arrow(false);
-            b.menu.popup();
         });
         row.add_controller(click);
 
@@ -1964,6 +2145,21 @@ impl Browser {
         let drag = gtk::DragSource::builder().actions(gtk::gdk::DragAction::MOVE).build();
         drag.connect_prepare(move |_, _, _| {
             Some(gtk::gdk::ContentProvider::for_value(&id.to_string().to_value()))
+        });
+        let this = Rc::downgrade(self);
+        drag.connect_drag_begin(move |_, _| {
+            if let Some(b) = this.upgrade() {
+                b.dragging.set(true);
+                b.offer_drop_halves(true);
+            }
+        });
+        let this = Rc::downgrade(self);
+        drag.connect_drag_end(move |_, _, _| {
+            if let Some(b) = this.upgrade() {
+                b.dragging.set(false);
+                b.offer_drop_halves(false);
+                b.peek_leave();
+            }
         });
         row.add_controller(drag);
         let drop = gtk::DropTarget::new(glib::Type::STRING, gtk::gdk::DragAction::MOVE);
@@ -2179,7 +2375,7 @@ impl Browser {
         dialog.set_default_response(Some("block"));
         let request = request.clone();
         let this = Rc::downgrade(self);
-        dialog.choose(Some(&self.window), gio::Cancellable::NONE, move |response| {
+        dialog.choose(Some(&self.dialog_parent()), gio::Cancellable::NONE, move |response| {
             let allow = response == "allow";
             if let Some(b) = this.upgrade() {
                 b.permissions.borrow_mut().set(&site, kind, allow);
@@ -2206,6 +2402,11 @@ impl Browser {
         self.window.set_fullscreened(on);
         if self.layout.get() == Layout::Top {
             self.top_bar.set_visible(!on);
+        } else if self.folded.get() {
+            self.peek_zone.set_visible(!on);
+            if on {
+                self.peek.set_reveal_child(false);
+            }
         } else {
             self.column.set_visible(!on);
         }
@@ -2249,7 +2450,7 @@ impl Browser {
             store::save("permissions", &*b.permissions.borrow());
         });
         self.field.set_visible(false);
-        self.panel.open_deletable("Site permissions — Enter flips, Delete forgets", provider, pick, remove);
+        self.panel().open_deletable("Site permissions — Enter flips, Delete forgets", provider, pick, remove);
     }
 
     /// Zoom the page in front; `None` puts it back to 100%.
@@ -2372,7 +2573,7 @@ impl Browser {
             b.toast("Shown again");
         });
         self.field.set_visible(false);
-        self.panel.open("What is hidden here", provider, pick);
+        self.panel().open("What is hidden here", provider, pick);
     }
 
     /// A way to tell the person something, for code that outlives a borrow.
@@ -2435,13 +2636,51 @@ impl Browser {
             }
         });
         self.field.set_visible(false);
-        self.panel.open("Downloads", provider, pick);
+        self.panel().open("Downloads", provider, pick);
     }
 
     fn toast(&self, text: &str) {
         let toast = adw::Toast::new(text);
         toast.set_timeout(2);
-        self.toasts.add_toast(toast);
+        self.toast_host().add_toast(toast);
+    }
+
+    // ---- which window is in use ---------------------------------------------
+    //
+    // Settings is a window of its own. A panel, a question or a note that
+    // comes from there has to appear over it, not behind it in the main window:
+    // each window has its own host for them, and the one in use is used.
+
+    fn settings_in_use(&self) -> Option<(adw::Window, Rc<Panel>, adw::ToastOverlay)> {
+        let ui = self.settings_ui.borrow();
+        let ui = ui.as_ref()?;
+        // In use unless the main window is the one with the keyboard.
+        let in_use = ui.window.is_active() || !self.window.is_active();
+        in_use.then(|| (ui.window.clone(), ui.panel.clone(), ui.toasts.clone()))
+    }
+
+    pub(super) fn panel(&self) -> Rc<Panel> {
+        self.settings_in_use().map(|(_, p, _)| p).unwrap_or_else(|| self.main_panel.clone())
+    }
+
+    pub(super) fn toast_host(&self) -> adw::ToastOverlay {
+        self.settings_in_use().map(|(_, _, t)| t).unwrap_or_else(|| self.toasts.clone())
+    }
+
+    /// The window a question is asked over.
+    pub(super) fn dialog_parent(&self) -> gtk::Window {
+        self.settings_in_use().map(|(w, _, _)| w.upcast()).unwrap_or_else(|| self.window.clone().upcast())
+    }
+
+    fn any_panel_open(&self) -> bool {
+        self.main_panel.is_open() || self.settings_ui.borrow().as_ref().is_some_and(|u| u.panel.is_open())
+    }
+
+    fn close_panels(&self) {
+        self.main_panel.close();
+        if let Some(ui) = self.settings_ui.borrow().as_ref() {
+            ui.panel.close();
+        }
     }
 
     /// Bookmark this page, or take it off if it already is.
@@ -2478,7 +2717,7 @@ impl Browser {
             }
         });
         self.field.set_visible(false);
-        self.panel.open("Search bookmarks", provider, pick);
+        self.panel().open("Search bookmarks", provider, pick);
     }
 
     fn open_history(self: &Rc<Self>) {
@@ -2493,7 +2732,7 @@ impl Browser {
             }
         });
         self.field.set_visible(false);
-        self.panel.open("Search history", provider, pick);
+        self.panel().open("Search history", provider, pick);
     }
 
     /// The open tabs by name, to go to one.
@@ -2528,7 +2767,7 @@ impl Browser {
             }
         });
         self.field.set_visible(false);
-        self.panel.open("Go to tab", provider, pick);
+        self.panel().open("Go to tab", provider, pick);
     }
 
     // ---- sleep ----------------------------------------------------------

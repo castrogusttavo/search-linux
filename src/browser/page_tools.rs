@@ -61,7 +61,7 @@ impl Browser {
                 }
             });
             b.field.set_visible(false);
-            b.panel.open("Outline of this page", provider, pick);
+            b.panel().open("Outline of this page", provider, pick);
         });
     }
 
@@ -92,7 +92,7 @@ impl Browser {
                 ),
             );
             dialog.add_response("ok", "OK");
-            dialog.present(Some(&self.window));
+            dialog.present(Some(&self.dialog_parent()));
             return;
         }
         // The first time for a server: say what is about to be sent, and where.
@@ -107,7 +107,7 @@ impl Browser {
             dialog.add_response("ok", "Translate");
             dialog.set_close_response("cancel");
             let this = Rc::downgrade(self);
-            dialog.choose(Some(&self.window), gio::Cancellable::NONE, move |response| {
+            dialog.choose(Some(&self.dialog_parent()), gio::Cancellable::NONE, move |response| {
                 if response != "ok" {
                     return;
                 }

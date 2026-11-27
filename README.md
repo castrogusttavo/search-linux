@@ -39,6 +39,7 @@ cargo run                 # development
 | `Ctrl+D` duplicate · `Ctrl+Shift+C` copy address · `Ctrl+Shift+V` paste and go | `Ctrl+Shift+P` pin · `Ctrl+Shift+N` private tab · `Ctrl+,` settings |
 | `Ctrl+Alt+L` passwords · `Ctrl+P` print | `Ctrl+=` `Ctrl+-` `Ctrl+0` zoom |
 | `Ctrl+Shift+S` tabs down the left or across the top | `Ctrl+Shift+O` outline · `Ctrl+Shift+Y` translate |
+| `Ctrl+S` fold the tabs; reach the left edge to bring them out | Drag a tab onto the page to split |
 | `F5` / `Ctrl+R` reload · `Ctrl+Alt+R` reload from origin | `Esc` puts away whatever is open |
 
 ## Where things are

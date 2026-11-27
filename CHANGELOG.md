@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.0.6
+
+Split view you can drag, and a column that comes out when you reach for it.
+
+**Added**
+- **Drag a tab onto the page** to put it beside the page in front: two halves
+  light up, and the tab goes on the one you drop it on. Which page is on the
+  left is kept, and comes back at launch.
+- **A pair is one line in the column** (or one pill in the strip): its two tabs
+  side by side, the one with the keyboard marked, each with its own close button
+  and its own right-click menu. Choosing either half chooses that page.
+- **The folded column comes out over the page** when the pointer reaches the
+  left edge, as in Zen and Helium: nothing is resized, it floats with a shadow,
+  and goes back a moment after the pointer leaves (not while a menu is open or a
+  tab is being dragged). The window's three lights wait in the page's corner
+  meanwhile. The fold is remembered.
+
+**Fixed**
+- Panels, questions and notes opened from Settings (passwords, site permissions,
+  the master password, clearing history…) appeared in the main window, behind
+  Settings. Each window now has its own place for them, and the one in use is
+  used, so they appear over it.
+- The installed launcher entry now names the program's full path and has an
+  icon, so launchers with a minimal PATH (wofi under Hyprland) list it.
+
 ## 0.0.5
 
 Everything the original had that a Linux browser can have, and a welcome.

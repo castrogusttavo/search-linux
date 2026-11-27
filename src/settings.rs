@@ -106,6 +106,9 @@ pub struct Settings {
     pub look: Look,
     pub layout: Layout,
     pub engine: Engine,
+    /// The column of tabs is folded away: it comes out when the pointer reaches
+    /// the left edge, and goes back when it leaves.
+    pub folded: bool,
     /// Behind the blank tab.
     pub wall: Wall,
     pub sleep: SleepPace,
@@ -137,6 +140,7 @@ impl Default for Settings {
             look: Look::System,
             layout: Layout::Sidebar,
             engine: Engine::DuckDuckGo,
+            folded: false,
             wall: Wall::default(),
             sleep: SleepPace::Normal,
             shield: true,
@@ -265,6 +269,7 @@ mod tests {
             look: Look::Light,
             layout: Layout::Top,
             engine: Engine::Brave,
+            folded: true,
             wall: Wall::default(),
             sleep: SleepPace::Sooner,
             shield: false,

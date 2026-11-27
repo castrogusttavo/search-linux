@@ -168,6 +168,7 @@ impl Panel {
         keys.connect_key_pressed(move |_, key, _, _| {
             let Some(p) = this.upgrade() else { return glib::Propagation::Proceed };
             match key {
+                gtk::gdk::Key::Escape => p.close(),
                 gtk::gdk::Key::Down => p.list.move_selection(1),
                 gtk::gdk::Key::Up => p.list.move_selection(-1),
                 gtk::gdk::Key::Delete => {

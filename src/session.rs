@@ -16,6 +16,9 @@ pub struct SavedTab {
     /// The other tab of its split pair: a position in `Session::tabs`.
     #[serde(default)]
     pub partner: Option<usize>,
+    /// In a pair, whether this is the page on the left.
+    #[serde(default)]
+    pub left: bool,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
@@ -37,6 +40,7 @@ pub struct TabState {
     pub space: u64,
     /// The other tab of its split pair, as a position in the same list.
     pub partner: Option<usize>,
+    pub left: bool,
 }
 
 impl Session {
@@ -58,6 +62,7 @@ impl Session {
                 pinned: t.pinned,
                 space: t.space,
                 partner: t.partner.and_then(|p| at.get(p).copied().flatten()),
+                left: t.left,
             })
             .collect();
         Session { tabs: saved, current: front, spaces: Vec::new(), space: 0 }
@@ -69,7 +74,7 @@ mod tests {
     use super::*;
 
     fn t(url: &str) -> TabState {
-        TabState { url: url.to_owned(), title: format!("title of {url}"), pinned: false, space: 1, partner: None }
+        TabState { url: url.to_owned(), title: format!("title of {url}"), pinned: false, space: 1, partner: None, left: false }
     }
 
     #[test]
@@ -97,6 +102,18 @@ mod tests {
     }
 
     #[test]
+    fn which_page_is_on_the_left_is_kept() {
+        let mut tabs = vec![t("a"), t("b")];
+        tabs[0].partner = Some(1);
+        tabs[1].partner = Some(0);
+        tabs[1].left = true;
+        let s = Session::from_tabs(&tabs, None);
+        assert!(!s.tabs[0].left && s.tabs[1].left);
+        let back: Session = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert!(back.tabs[1].left);
+    }
+
+    #[test]
     fn a_partner_that_was_dropped_is_no_partner() {
         let mut tabs = vec![t("a"), t("")];
         tabs[0].partner = Some(1);
@@ -120,6 +137,7 @@ mod tests {
         assert!(!old.tabs[0].pinned);
         assert_eq!(old.tabs[0].space, 0, "an old file has no spaces: the first one");
         assert_eq!(old.tabs[0].partner, None);
+        assert!(!old.tabs[0].left);
         assert!(old.spaces.is_empty());
     }
 

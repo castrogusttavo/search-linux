@@ -268,7 +268,7 @@ impl Browser {
                 }
             });
             b.field.set_visible(false);
-            b.panel.open_deletable("Passwords — Enter copies, Delete removes", provider, pick, remove);
+            b.panel().open_deletable("Passwords — Enter copies, Delete removes", provider, pick, remove);
         }));
     }
 
@@ -494,7 +494,7 @@ impl Browser {
         dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
         dialog.set_extra_child(Some(&form));
         let (a, b) = (first.clone(), second.clone());
-        dialog.choose(Some(&self.window), gio::Cancellable::NONE, move |response| {
+        dialog.choose(Some(&self.dialog_parent()), gio::Cancellable::NONE, move |response| {
             if response == "ok" {
                 then(Zeroizing::new(a.text().to_string()), Zeroizing::new(b.text().to_string()));
             }

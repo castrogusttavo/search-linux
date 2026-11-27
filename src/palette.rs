@@ -313,6 +313,26 @@ list.settings-rail, list.settings-rail > row {{ background: none; }}
   box-shadow: none;
 }}
 
+/* ---- a pair in the column, and dragging a tab to make one ------------------ */
+
+.pair-row {{ min-height: 26px; }}
+.pane-body {{ padding: 0 4px; border-radius: 7px; min-height: 24px; }}
+.pair-row .pane-body.focus {{ background-color: {pin_live}; color: {ink}; }}
+.drop-zone {{ margin: 12px; border-radius: 16px; border: 2px dashed transparent; }}
+.drop-zone:drop(active) {{
+  background-color: rgba(70,130,255,0.13);
+  border-color: rgba(70,130,255,0.6);
+}}
+
+/* ---- the folded column, out over the page ------------------------------- */
+
+.fold-lights .lights {{ margin: 14px 0 0 0; }}
+.column.floating {{
+  border: 1px solid {hairline};
+  border-radius: 14px;
+  box-shadow: 0 10px 34px {glow};
+}}
+
 /* ---- tabs across the top ------------------------------------------------ */
 
 .topbar {{
