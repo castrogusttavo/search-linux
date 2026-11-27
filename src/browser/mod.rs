@@ -75,6 +75,7 @@ struct Tab {
     pill: gtk::Button,
     /// Mark, title and close button.
     body: gtk::Box,
+    close: gtk::Button,
     label: gtk::Label,
     mark: gtk::Stack,
     icon: gtk::Image,
@@ -91,11 +92,25 @@ struct Parts {
     row: gtk::ListBoxRow,
     pill: gtk::Button,
     body: gtk::Box,
+    close: gtk::Button,
+}
+
+/// Whether a click at a place in a widget lands on a tab's close button (or
+/// something in it). The tab around it must leave that click to the button.
+fn on_close_button(root: &gtk::Widget, x: f64, y: f64) -> bool {
+    let mut at = root.pick(x, y, gtk::PickFlags::DEFAULT);
+    while let Some(w) = at {
+        if w.has_css_class("tab-close") {
+            return true;
+        }
+        at = w.parent();
+    }
+    false
 }
 
 impl Tab {
     fn clone_parts(&self) -> Parts {
-        Parts { row: self.row.clone(), pill: self.pill.clone(), body: self.body.clone() }
+        Parts { row: self.row.clone(), pill: self.pill.clone(), body: self.body.clone(), close: self.close.clone() }
     }
 }
 
@@ -116,6 +131,9 @@ pub struct Browser {
     fold_lights: gtk::Box,
     /// Bumped whenever the pointer comes back, so a pending hide knows to stand down.
     peek_gen: Cell<u32>,
+    /// The fade of the column coming out, and the slide of the page making room.
+    peek_anim: RefCell<Option<adw::TimedAnimation>>,
+    slide_anim: RefCell<Option<adw::TimedAnimation>>,
     /// A tab is being dragged: the column stays out so it can be dropped.
     dragging: Cell<bool>,
     paned: gtk::Paned,
@@ -245,6 +263,13 @@ impl Browser {
             ("zoom", "win.zoom"),
         ] {
             let b = gtk::Button::new();
+            let glyph = gtk::Label::new(Some(match kind {
+                "close" => "×",
+                "minimize" => "−",
+                _ => "+",
+            }));
+            glyph.add_css_class("light-glyph");
+            b.set_child(Some(&glyph));
             b.add_css_class("light");
             b.add_css_class(kind);
             b.set_action_name(Some(action));
@@ -345,7 +370,7 @@ impl Browser {
         // until the pointer asks for it.
         let peek = gtk::Revealer::builder()
             .transition_type(gtk::RevealerTransitionType::SlideRight)
-            .transition_duration(160)
+            .transition_duration(240)
             .halign(gtk::Align::Start)
             .valign(gtk::Align::Fill)
             .margin_start(8)
@@ -364,7 +389,8 @@ impl Browser {
         let fold_lights = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         fold_lights.set_halign(gtk::Align::Start);
         fold_lights.set_valign(gtk::Align::Start);
-        fold_lights.set_margin_start(12);
+        // Where the lights are in the column, so they don't move when it folds.
+        fold_lights.set_margin_start(10);
         fold_lights.set_margin_top(0);
         fold_lights.add_css_class("fold-lights");
         fold_lights.set_visible(false);
@@ -442,6 +468,8 @@ impl Browser {
             peek_zone,
             fold_lights,
             peek_gen: Cell::new(0),
+            peek_anim: RefCell::new(None),
+            slide_anim: RefCell::new(None),
             dragging: Cell::new(false),
             paned,
             handle,
@@ -497,7 +525,7 @@ impl Browser {
         browser.wire_peek();
         browser.wire_drop_zones();
         if settings::get().folded && browser.layout.get() == Layout::Sidebar {
-            browser.fold_sidebar();
+            browser.fold_sidebar(false);
         }
         browser.refresh_space_bar();
         browser.apply_space();
@@ -698,6 +726,7 @@ impl Browser {
                 }
                 // Dev: the pointer reaches the left edge / leaves the column.
                 "peek" => this.peek_enter(),
+                "unfold-now" => this.unfold_sidebar(false),
                 "peek-leave" => this.peek_leave(),
                 // Dev: open Settings at a section.
                 "settings" => this.show_settings(&arg),
@@ -1134,19 +1163,41 @@ impl Browser {
         // On a line shared by a pair, each half is its own tab: a click selects
         // it, and a right-click is its menu. On its own line the row answers.
         content.add_css_class("pane-body");
+        let half = content.clone().upcast::<gtk::Widget>();
         let pick = gtk::GestureClick::builder().button(1).build();
         let this = Rc::downgrade(self);
-        pick.connect_pressed(move |g, _, _, _| {
+        let over = half.clone();
+        pick.connect_pressed(move |g, _, x, y| {
             let Some(b) = this.upgrade() else { return };
-            if b.partner_of(id).is_some() {
+            // The close button is the button's own: claiming this press would
+            // cancel its click.
+            if b.partner_of(id).is_some() && !on_close_button(&over, x, y) {
                 g.set_state(gtk::EventSequenceState::Claimed);
                 b.select(id);
             }
         });
         content.add_controller(pick);
+        // On a shared line the close button shows only under the pointer, so the
+        // title has the room.
+        let hover = gtk::EventControllerMotion::new();
+        let this = Rc::downgrade(self);
+        let shown = close.clone();
+        hover.connect_enter(move |_, _, _| {
+            if this.upgrade().is_some_and(|b| b.partner_of(id).is_some()) {
+                shown.set_visible(true);
+            }
+        });
+        let this = Rc::downgrade(self);
+        let hidden = close.clone();
+        hover.connect_leave(move |_| {
+            if this.upgrade().is_some_and(|b| b.partner_of(id).is_some()) {
+                hidden.set_visible(false);
+            }
+        });
+        content.add_controller(hover);
         let menu = gtk::GestureClick::builder().button(3).build();
         let this = Rc::downgrade(self);
-        let half = content.clone().upcast::<gtk::Widget>();
+        let half = half.clone();
         menu.connect_pressed(move |g, _, x, y| {
             let Some(b) = this.upgrade() else { return };
             if b.partner_of(id).is_some() {
@@ -1173,6 +1224,7 @@ impl Browser {
             row,
             pill,
             body: content.clone(),
+            close: close.clone(),
             label,
             mark,
             icon,
@@ -1262,6 +1314,11 @@ impl Browser {
             self.show(id);
             self.entry.set_text(&url);
             self.sync_field();
+            // The page has the keyboard at once: scroll and type go to it, not
+            // to the row that was just clicked.
+            if let Some(v) = self.current_view() {
+                v.grab_focus();
+            }
         }
     }
 
@@ -1862,6 +1919,9 @@ impl Browser {
         for tab in [id, partner] {
             if let Some(t) = self.tabs.borrow().iter().find(|t| t.id == tab) {
                 t.body.remove_css_class("focus");
+                t.close.set_visible(true);
+                t.row.remove_css_class("paired");
+                t.pill.remove_css_class("paired");
                 self.place_body(t);
                 self.show_tab_widgets(t);
             }
@@ -2141,6 +2201,22 @@ impl Browser {
         });
         row.add_controller(click);
 
+        // A press switches to the tab at once, not on release: the page is
+        // already coming forward while the button is still down, as in Zen and
+        // Helium. (Not on the close button, and not on a pair's line, whose two
+        // halves answer for themselves.)
+        let press = gtk::GestureClick::builder().button(1).build();
+        press.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let this = Rc::downgrade(self);
+        let over = row.clone().upcast::<gtk::Widget>();
+        press.connect_pressed(move |_, _, x, y| {
+            let Some(b) = this.upgrade() else { return };
+            if b.partner_of(id).is_none() && !on_close_button(&over, x, y) {
+                b.select(id);
+            }
+        });
+        row.add_controller(press);
+
         // Drag a tab to where it should be.
         let drag = gtk::DragSource::builder().actions(gtk::gdk::DragAction::MOVE).build();
         drag.connect_prepare(move |_, _, _| {
@@ -2220,6 +2296,15 @@ impl Browser {
                     b.select(id);
                 }
             });
+            let press = gtk::GestureClick::builder().button(1).build();
+            press.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let this = Rc::downgrade(self);
+            press.connect_pressed(move |_, _, _, _| {
+                if let Some(b) = this.upgrade() {
+                    b.select(id);
+                }
+            });
+            tile.add_controller(press);
             self.pins.append(&tile);
             if let Some(t) = self.tabs.borrow_mut().iter_mut().find(|t| t.id == id) {
                 t.pinned = true;

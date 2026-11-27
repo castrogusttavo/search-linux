@@ -51,6 +51,7 @@ pub fn css(dim: bool) -> String {
     let faint = shade(0.17, 0.236, dim);
     let ink_soft = shade(0.35, 0.35, dim);
     let tile = shade(0.0347, 0.0402, dim);
+    let card = if dim { "rgba(255,255,255,0.15)".to_owned() } else { ground.clone() };
     let pin_live = shade(0.10, 0.112, dim);
     let glow = if dim { "rgba(0,0,0,0.35)" } else { "rgba(0,0,0,0.06)" };
     let glow_list = if dim { "rgba(0,0,0,0.35)" } else { "rgba(0,0,0,0.07)" };
@@ -112,21 +113,36 @@ paned > separator {{
   min-height: 12px;
   padding: 0;
   margin-right: 8px;
-  border-radius: 6px;
-  border: none;
+  border-radius: 9999px;
+  border: 1px solid rgba(0,0,0,0.14);
   box-shadow: none;
   background-image: none;
+  transition: background-color 180ms ease;
 }}
 .light.close {{ background-color: #ff5f57; }}
 .light.minimize {{ background-color: #febc2e; }}
 .light.zoom {{ background-color: #28c840; }}
+/* A window nobody is using has grey lights, until the pointer is on them. */
 window:backdrop .light {{ background-color: {resting}; }}
+window:backdrop .lights:hover .light.close {{ background-color: #ff5f57; }}
+window:backdrop .lights:hover .light.minimize {{ background-color: #febc2e; }}
+window:backdrop .lights:hover .light.zoom {{ background-color: #28c840; }}
+/* What each does, shown when the pointer is over the three. */
+.light-glyph {{
+  font-size: 9px;
+  font-weight: 800;
+  color: rgba(0,0,0,0.55);
+  opacity: 0;
+  transition: opacity 140ms ease;
+}}
+.lights:hover .light-glyph {{ opacity: 1; }}
 
 list.tabs, list.tabs > row {{
   background: none;
 }}
 
 .tab-row {{
+  transition: background-color 150ms ease, color 150ms ease;
   min-height: 28px;
   padding: 0 7px 0 11px;
   margin-bottom: 2px;
@@ -156,6 +172,7 @@ list.tabs, list.tabs > row {{
 .mark image {{ border-radius: 3px; }}
 
 .tab-close {{
+  transition: opacity 150ms ease, background-color 150ms ease;
   opacity: 0;
   min-width: 15px;
   min-height: 15px;
@@ -215,6 +232,7 @@ entry.field-entry > text {{ min-height: 22px; }}
   color: {ink};
 }}
 .welcome-way {{
+  transition: background-color 150ms ease, color 150ms ease;
   min-width: 150px;
   min-height: 64px;
   border-radius: 12px;
@@ -227,7 +245,7 @@ entry.field-entry > text {{ min-height: 22px; }}
 }}
 .welcome-way:checked {{ background-color: {wash}; color: {ink}; border-color: {muted}; }}
 .welcome-foot {{ padding-top: 18px; }}
-.welcome-dot {{ min-width: 6px; min-height: 6px; border-radius: 3px; background-color: {faint}; }}
+.welcome-dot {{ min-width: 6px; min-height: 6px; border-radius: 9999px; background-color: {faint}; }}
 .welcome-dot.on {{ background-color: {ink}; }}
 .welcome-primary {{
   min-height: 34px;
@@ -254,6 +272,7 @@ entry.field-entry > text {{ min-height: 22px; }}
 .settings-left {{ background-color: {ground}; padding-bottom: 12px; }}
 list.settings-rail, list.settings-rail > row {{ background: none; }}
 .settings-rail-row {{
+  transition: background-color 150ms ease, color 150ms ease;
   min-height: 30px;
   border-radius: 9px;
   margin: 1px 10px;
@@ -280,6 +299,7 @@ list.settings-rail, list.settings-rail > row {{ background: none; }}
 }}
 .segmented {{ border: 1px solid {hairline}; border-radius: 9px; padding: 2px; }}
 .seg {{
+  transition: background-color 150ms ease, color 150ms ease;
   min-height: 24px;
   padding: 0 12px;
   border-radius: 7px;
@@ -293,6 +313,7 @@ list.settings-rail, list.settings-rail > row {{ background: none; }}
 .seg:hover {{ background-color: {hover}; }}
 .seg:checked {{ background-color: {wash}; color: {ink}; }}
 .settings-button {{
+  transition: background-color 150ms ease, color 150ms ease;
   min-height: 26px;
   padding: 0 12px;
   border-radius: 8px;
@@ -315,9 +336,28 @@ list.settings-rail, list.settings-rail > row {{ background: none; }}
 
 /* ---- a pair in the column, and dragging a tab to make one ------------------ */
 
-.pair-row {{ min-height: 26px; }}
-.pane-body {{ padding: 0 4px; border-radius: 7px; min-height: 24px; }}
-.pair-row .pane-body.focus {{ background-color: {pin_live}; color: {ink}; }}
+.tab-row.paired, .tab-pill.paired {{ padding: 0 2px; background: none; }}
+.tab-row.paired:hover, .tab-row.paired:selected,
+.tab-pill.paired:hover, .tab-pill.paired.live {{ background: none; }}
+/* One line, two tabs: a segmented control, the page with the keyboard its card. */
+.pair-row {{
+  background-color: {wash};
+  border-radius: 10px;
+  padding: 2px;
+}}
+.pair-row .pane-body {{
+  padding: 0 8px;
+  border-radius: 8px;
+  min-height: 24px;
+  color: {muted};
+  transition: background-color 160ms ease, box-shadow 160ms ease, color 160ms ease;
+}}
+.pair-row .pane-body:hover {{ background-color: {hover}; }}
+.pair-row .pane-body.focus {{
+  background-color: {card};
+  color: {ink};
+  box-shadow: 0 1px 3px rgba(0,0,0,0.14);
+}}
 .drop-zone {{ margin: 12px; border-radius: 16px; border: 2px dashed transparent; }}
 .drop-zone:drop(active) {{
   background-color: rgba(70,130,255,0.13);
@@ -343,10 +383,12 @@ list.settings-rail, list.settings-rail > row {{ background: none; }}
 }}
 .topbar .lights {{ margin: 14px 6px 14px 0; }}
 .topbar .pins {{ margin: 0 4px 0 6px; }}
-.topbar .gear {{ margin: 0 2px; }}
+.topbar .gear {{
+  transition: background-color 150ms ease, color 150ms ease; margin: 0 2px; }}
 .topbar .space-bar {{ margin: 0 4px 0 0; }}
 .strip {{ padding: 5px 0; }}
 .tab-pill {{
+  transition: background-color 150ms ease, color 150ms ease;
   min-height: 28px;
   padding: 0 7px 0 11px;
   border-radius: 9px;
@@ -361,6 +403,7 @@ list.settings-rail, list.settings-rail > row {{ background: none; }}
 .tab-pill.live {{ background-color: {wash}; color: {ink}; }}
 .tab-pill:hover .tab-close, .tab-pill.live .tab-close {{ opacity: 1; }}
 .top-plus {{
+  transition: background-color 150ms ease, color 150ms ease;
   min-width: 26px;
   min-height: 26px;
   padding: 0;
@@ -380,7 +423,7 @@ list.settings-rail, list.settings-rail > row {{ background: none; }}
   min-width: 12px;
   min-height: 12px;
   padding: 0;
-  border-radius: 6px;
+  border-radius: 9999px;
   border: none;
   box-shadow: none;
   background-image: none;
@@ -388,6 +431,7 @@ list.settings-rail, list.settings-rail > row {{ background: none; }}
 }}
 .space-dot.current {{ box-shadow: 0 0 0 2px {ground}, 0 0 0 3px {muted}; }}
 .space-add {{
+  transition: background-color 150ms ease, color 150ms ease;
   min-width: 18px;
   min-height: 18px;
   padding: 0;
@@ -405,6 +449,7 @@ list.settings-rail, list.settings-rail > row {{ background: none; }}
 
 .pins {{ margin: 0 0 8px 0; }}
 .pin {{
+  transition: background-color 150ms ease, color 150ms ease;
   min-width: 30px;
   min-height: 30px;
   padding: 0;
@@ -442,6 +487,7 @@ list.settings-rail, list.settings-rail > row {{ background: none; }}
   box-shadow: 0 6px 20px {glow_list};
 }}
 .find-button {{
+  transition: background-color 150ms ease, color 150ms ease;
   min-width: 24px;
   min-height: 24px;
   padding: 0;
@@ -467,6 +513,7 @@ list.settings-rail, list.settings-rail > row {{ background: none; }}
 .panel scrolledwindow {{ padding: 6px; }}
 list.items, list.items > row {{ background: none; }}
 row.item {{
+  transition: background-color 150ms ease, color 150ms ease;
   border-radius: 9px;
   padding: 7px 12px;
   min-height: 20px;

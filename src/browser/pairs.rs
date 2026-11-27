@@ -65,6 +65,12 @@ impl Browser {
         }
         line.append(&lt.body);
         line.append(&rt.body);
+        // Hidden until the pointer is on a half, so each title has the room.
+        lt.close.set_visible(false);
+        rt.close.set_visible(false);
+        for w in [lt.row.upcast_ref::<gtk::Widget>(), lt.pill.upcast_ref()] {
+            w.add_css_class("paired");
+        }
         if self.layout.get() == Layout::Top {
             lt.pill.set_child(Some(&line));
         } else {

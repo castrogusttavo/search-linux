@@ -27,7 +27,7 @@ impl Browser {
     /// Put the tabs where the layout says. Safe to call at any time.
     pub(super) fn apply_layout(self: &Rc<Self>, layout: Layout) {
         // The column goes back beside the page before it moves anywhere.
-        self.unfold_sidebar();
+        self.unfold_sidebar(false);
         self.layout.set(layout);
         let top = layout == Layout::Top;
 
@@ -127,47 +127,108 @@ impl Browser {
         if self.layout.get() == Layout::Top {
             self.top_bar.set_visible(!self.top_bar.is_visible());
         } else if self.folded.get() {
-            self.unfold_sidebar();
+            self.unfold_sidebar(true);
         } else {
-            self.fold_sidebar();
+            self.fold_sidebar(true);
         }
     }
 
-    /// The column leaves its place beside the page and waits at the left edge:
-    /// the page takes the whole width, and the pointer brings the column back
-    /// over it.
-    pub(super) fn fold_sidebar(&self) {
+    /// Moves the page's left edge from one width to another, the page making
+    /// room (or taking it) smoothly instead of jumping.
+    fn slide_column(self: &Rc<Self>, from: f64, to: f64, animated: bool, done: impl Fn(&Rc<Self>) + 'static) {
+        if let Some(a) = self.slide_anim.borrow_mut().take() {
+            a.pause();
+        }
+        if !animated {
+            self.paned.set_position(to as i32);
+            return done(self);
+        }
+        let paned = self.paned.clone();
+        let anim = adw::TimedAnimation::builder()
+            .widget(&self.paned)
+            .value_from(from)
+            .value_to(to)
+            .duration(240)
+            .easing(adw::Easing::EaseOutCubic)
+            .target(&adw::CallbackAnimationTarget::new(move |v| paned.set_position(v.round() as i32)))
+            .build();
+        let this = Rc::downgrade(self);
+        anim.connect_done(move |_| {
+            if let Some(b) = this.upgrade() {
+                done(&b);
+            }
+        });
+        anim.play();
+        *self.slide_anim.borrow_mut() = Some(anim);
+    }
+
+    /// Fades the floating column to a clearness, from where it is.
+    fn fade_peek(&self, to: f64, ms: u32) {
+        if let Some(a) = self.peek_anim.borrow_mut().take() {
+            a.pause();
+        }
+        let peek = self.peek.clone();
+        let anim = adw::TimedAnimation::builder()
+            .widget(&self.peek)
+            .value_from(self.peek.opacity())
+            .value_to(to)
+            .duration(ms)
+            .easing(if to > 0.5 { adw::Easing::EaseOutCubic } else { adw::Easing::EaseInCubic })
+            .target(&adw::CallbackAnimationTarget::new(move |v| peek.set_opacity(v)))
+            .build();
+        anim.play();
+        *self.peek_anim.borrow_mut() = Some(anim);
+    }
+
+    /// The column slides away from beside the page, which takes the width
+    /// as it goes, and then waits at the left edge: the pointer brings it back
+    /// over the page.
+    pub(super) fn fold_sidebar(self: &Rc<Self>, animated: bool) {
         if self.folded.get() {
             return;
         }
         self.folded.set(true);
-        self.paned.set_start_child(None::<&gtk::Widget>);
-        self.column.set_visible(true);
-        self.column.set_width_request(metrics::SIDE);
-        self.column.add_css_class("floating");
-        self.peek.set_child(Some(&self.column));
-        self.peek.set_reveal_child(false);
-        self.peek.set_visible(true);
-        self.peek_zone.set_visible(true);
-        self.lights_to_corner();
         settings::update(|s| s.folded = true);
+        // The lights are in the same place in the corner as in the column.
+        self.lights_to_corner();
+        self.paned.set_shrink_start_child(true);
+        let from = self.paned.position() as f64;
+        self.slide_column(from, 0.0, animated, |b| {
+            b.paned.set_start_child(None::<&gtk::Widget>);
+            b.paned.set_shrink_start_child(false);
+            b.column.set_visible(true);
+            b.column.set_width_request(metrics::SIDE);
+            b.column.add_css_class("floating");
+            b.peek.set_child(Some(&b.column));
+            b.peek.set_reveal_child(false);
+            b.peek.set_opacity(0.0);
+            b.peek.set_visible(true);
+            b.peek_zone.set_visible(true);
+        });
     }
 
-    pub(super) fn unfold_sidebar(&self) {
+    /// The column comes back beside the page, which gives up the width smoothly.
+    pub(super) fn unfold_sidebar(self: &Rc<Self>, animated: bool) {
         if !self.folded.get() {
             return;
         }
         self.folded.set(false);
+        settings::update(|s| s.folded = false);
+        // Out of the overlay at once, and into its place with no width.
         self.peek.set_reveal_child(false);
         self.peek.set_child(None::<&gtk::Widget>);
         self.peek.set_visible(false);
         self.peek_zone.set_visible(false);
         self.column.remove_css_class("floating");
-        self.column.set_size_request(metrics::SIDE_MIN, -1);
-        self.lights_to_column();
+        self.column.set_size_request(-1, -1);
+        self.paned.set_shrink_start_child(true);
+        self.paned.set_position(0);
         self.paned.set_start_child(Some(&self.column));
-        self.paned.set_position(metrics::SIDE);
-        settings::update(|s| s.folded = false);
+        self.slide_column(0.0, metrics::SIDE as f64, animated, |b| {
+            b.paned.set_shrink_start_child(false);
+            b.column.set_size_request(metrics::SIDE_MIN, -1);
+            b.lights_to_column();
+        });
     }
 
     // ---- the lights ------------------------------------------------------------
@@ -225,6 +286,7 @@ impl Browser {
         self.peek_gen.set(self.peek_gen.get().wrapping_add(1));
         self.lights_to_column();
         self.peek.set_reveal_child(true);
+        self.fade_peek(1.0, 220);
     }
 
     /// A moment after the pointer leaves, the column goes back, unless it came
@@ -236,7 +298,7 @@ impl Browser {
         let generation = self.peek_gen.get().wrapping_add(1);
         self.peek_gen.set(generation);
         let this = Rc::downgrade(self);
-        glib::timeout_add_local_once(Duration::from_millis(450), move || {
+        glib::timeout_add_local_once(Duration::from_millis(380), move || {
             let Some(b) = this.upgrade() else { return };
             if b.peek_gen.get() != generation {
                 return; // the pointer came back
@@ -245,6 +307,7 @@ impl Browser {
                 return b.peek_leave(); // check again in a moment
             }
             b.peek.set_reveal_child(false);
+            b.fade_peek(0.0, 200);
             // Once it has slid away, the lights go back to the corner.
             let again = Rc::downgrade(&b);
             glib::timeout_add_local_once(Duration::from_millis(220), move || {
