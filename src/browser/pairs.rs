@@ -145,3 +145,37 @@ impl Browser {
         self.select(dragged);
     }
 }
+
+// ---- the mouse on a tab -------------------------------------------------------
+//
+// A press on a tab switches to it at once. But a drag starts with a press, and
+// to split, the dragged tab is dropped on the page that was in front *before*
+// that press. So when a drag begins, that page comes back to the front; and if
+// the drop doesn't make a pair (it was a reorder, or dropped nowhere), the tab
+// that was pressed is the one in front again, as the press made it.
+impl Browser {
+    pub(super) fn tab_pressed(self: &Rc<Self>, id: u64) {
+        self.press_from.set(self.current.get().filter(|c| *c != id));
+        self.select(id);
+    }
+
+    pub(super) fn drag_started(self: &Rc<Self>, id: u64) {
+        if self.partner_of(id).is_none() && self.current.get() == Some(id) {
+            let prev = self.press_from.get().filter(|p| self.tabs.borrow().iter().any(|t| t.id == *p));
+            if let Some(prev) = prev {
+                self.drag_state.set(Some((id, prev)));
+                self.select(prev);
+            }
+        }
+        self.offer_drop_halves(true);
+    }
+
+    pub(super) fn drag_ended(self: &Rc<Self>, id: u64) {
+        self.offer_drop_halves(false);
+        if let Some((dragged, _)) = self.drag_state.take() {
+            if dragged == id && self.current.get() != Some(id) && self.tabs.borrow().iter().any(|t| t.id == id) {
+                self.select(id);
+            }
+        }
+    }
+}

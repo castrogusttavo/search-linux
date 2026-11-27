@@ -19,7 +19,9 @@ A sidebar that moves like a browser's, and packages for the Linux you use.
   showing when the pointer is over them.
 - A pair in the column is a segmented line: the page with the keyboard is a card.
 - A press on a tab switches to it at once, and the page has the keyboard, as in
-  Zen and Helium.
+  Zen and Helium. Dragging a tab onto the page still splits: when a drag begins,
+  the page that was in front comes back to it (that's where the tab is dropped),
+  and a drag that doesn't make a pair leaves the pressed tab in front.
 
 **Fixed**
 - **Sign-ins were lost every time the browser closed.** WebKit keeps cookies

@@ -134,6 +134,10 @@ pub struct Browser {
     slide_anim: RefCell<Option<adw::TimedAnimation>>,
     /// A tab is being dragged: the column stays out so it can be dropped.
     dragging: Cell<bool>,
+    /// The tab that was in front when the last press on a tab began.
+    press_from: Cell<Option<u64>>,
+    /// A tab being dragged, and the page that was in front before it was pressed.
+    drag_state: Cell<Option<(u64, u64)>>,
     paned: gtk::Paned,
     /// Where the tabs and controls go in either layout.
     handle: gtk::WindowHandle,
@@ -458,6 +462,8 @@ impl Browser {
             peek_anim: RefCell::new(None),
             slide_anim: RefCell::new(None),
             dragging: Cell::new(false),
+            press_from: Cell::new(None),
+            drag_state: Cell::new(None),
             paned,
             handle,
             lights,
@@ -714,6 +720,18 @@ impl Browser {
                     }
                 }
                 "go" => this.navigate(&arg),
+                // Dev: what the mouse does with a tab (by its position): press it, start
+                // dragging it, drop it on the left or right half, and let go.
+                "mouse-drag" => {
+                    let (n, side) = arg.split_once(',').unwrap_or((arg.as_str(), "right"));
+                    let id = n.parse::<usize>().ok().and_then(|n| this.tabs.borrow().get(n).map(|t| t.id));
+                    if let Some(id) = id {
+                        this.tab_pressed(id);
+                        this.drag_started(id);
+                        this.split_with(id, side == "right");
+                        this.drag_ended(id);
+                    }
+                }
                 "keep-sessions" => crate::web::keep_session_cookies(),
                 // Dev: a tab (by its position) dropped on the page's left or right half.
                 "drop" => {
@@ -2214,7 +2232,7 @@ impl Browser {
         press.connect_pressed(move |_, _, x, y| {
             let Some(b) = this.upgrade() else { return };
             if b.partner_of(id).is_none() && !on_close_button(&over, x, y) {
-                b.select(id);
+                b.tab_pressed(id);
             }
         });
         row.add_controller(press);
@@ -2228,14 +2246,14 @@ impl Browser {
         drag.connect_drag_begin(move |_, _| {
             if let Some(b) = this.upgrade() {
                 b.dragging.set(true);
-                b.offer_drop_halves(true);
+                b.drag_started(id);
             }
         });
         let this = Rc::downgrade(self);
         drag.connect_drag_end(move |_, _, _| {
             if let Some(b) = this.upgrade() {
                 b.dragging.set(false);
-                b.offer_drop_halves(false);
+                b.drag_ended(id);
                 b.peek_leave();
             }
         });
