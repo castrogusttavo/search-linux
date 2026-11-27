@@ -4,6 +4,9 @@ A small, fast, quiet web browser, after [Search](https://github.com/driceroland/
 for the Mac. Tabs down the left and the page; one field; nothing in the way.
 Written in Rust on GTK 4, libadwaita and WebKitGTK.
 
+Not affiliated with Office Commun. The design, the block list and the behaviours
+are modelled on their MIT-licensed work (see `LICENSE`).
+
 This is a port of the idea and the look, not of the code: the original is
 SwiftUI on WKWebView, which has no Linux equivalent. See `CHANGELOG.md` for
 what is done and what is not.

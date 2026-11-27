@@ -2,6 +2,8 @@
 name = "search"
 version = "0.0.2"
 edition = "2024"
+license = "MIT"
+description = "A small, fast, quiet web browser for Linux, after Search for the Mac"
 
 [dependencies]
 adw = { version = "0.9", package = "libadwaita", features = ["v1_4"] }
