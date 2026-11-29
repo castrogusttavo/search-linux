@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.0.9
+
+**Added**
+- **Several windows at once:** `Ctrl+N`, or launching Search again (a launcher, `SUPER+B`),
+  opens a new window with a blank tab instead of only raising the existing one. Links from
+  other programs open as a tab in the window in use. History, bookmarks and site
+  permissions are shared by all windows. The app quits when the last window closes.
+  Limit: only the oldest open window's tabs are saved as the session, so on the next start
+  one window comes back, not all of them.
+
 ## 0.0.8
 
 Search now tells you when there is a newer version, and can install it.

@@ -56,11 +56,11 @@ impl Browser {
             return;
         }
         let schedule = Rc::new(RefCell::new(Schedule::new(Instant::now(), update::STARTUP_DELAY)));
-        let this = Rc::downgrade(self);
         // A light tick; the schedule decides whether a check is due. It never checks
         // while the setting is off, and a failed check backs off instead of repeating.
         glib::timeout_add_seconds_local(30, move || {
-            let Some(b) = this.upgrade() else { return glib::ControlFlow::Break };
+            // Any open window can announce; when none is left the process is ending.
+            let Some(b) = super::active() else { return glib::ControlFlow::Break };
             let now = Instant::now();
             if settings::get().check_updates && schedule.borrow().due(now) && !STATE.with(|s| s.borrow().busy) {
                 let sched = schedule.clone();

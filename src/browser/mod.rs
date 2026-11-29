@@ -115,6 +115,33 @@ impl Tab {
     }
 }
 
+thread_local! {
+    /// What every window shares: one copy each, so two windows never overwrite each
+    /// other's file with a stale one.
+    static HISTORY: Rc<RefCell<History>> = Rc::new(RefCell::new(store::load("history")));
+    static BOOKMARKS: Rc<RefCell<Bookmarks>> = Rc::new(RefCell::new(store::load("bookmarks")));
+    static PERMISSIONS: Rc<RefCell<Permissions>> = Rc::new(RefCell::new(store::load("permissions")));
+    static CURTAIN: Rc<RefCell<Curtain>> = Rc::new(RefCell::new(store::load("curtain")));
+    /// The open windows, oldest first. The oldest is the one that writes the session.
+    static WINDOWS: RefCell<Vec<std::rc::Weak<Browser>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Adds a window to the list of open ones.
+pub fn register(browser: &Rc<Browser>) {
+    WINDOWS.with(|w| w.borrow_mut().push(Rc::downgrade(browser)));
+}
+
+/// The open windows, oldest first.
+pub fn windows() -> Vec<Rc<Browser>> {
+    WINDOWS.with(|w| w.borrow().iter().filter_map(|b| b.upgrade()).filter(|b| !b.gone.get()).collect())
+}
+
+/// The window a link from outside goes to: the one in use, else the newest.
+pub fn active() -> Option<Rc<Browser>> {
+    let all = windows();
+    all.iter().find(|b| b.window.is_active()).or(all.last()).cloned()
+}
+
 pub struct Browser {
     window: adw::ApplicationWindow,
     column: gtk::Box,
@@ -155,11 +182,11 @@ pub struct Browser {
     /// Tabs closed, newest last, for reopening.
     closed: RefCell<Vec<(String, String)>>,
     dirty: Cell<bool>,
-    history: RefCell<History>,
+    history: Rc<RefCell<History>>,
     history_dirty: Cell<bool>,
-    bookmarks: RefCell<Bookmarks>,
+    bookmarks: Rc<RefCell<Bookmarks>>,
     toasts: adw::ToastOverlay,
-    curtain: RefCell<Curtain>,
+    curtain: Rc<RefCell<Curtain>>,
     sheets: RefCell<HashMap<String, webkit6::UserStyleSheet>>,
     downloads: downloads::Rows,
     /// The tab the context menu was opened on, and the one menu it uses.
@@ -181,7 +208,9 @@ pub struct Browser {
     vault: RefCell<Option<Vault>>,
     vault_used: Cell<Instant>,
     vault_busy: Cell<bool>,
-    permissions: RefCell<Permissions>,
+    permissions: Rc<RefCell<Permissions>>,
+    /// The window has been closed: its timers stop, and it no longer counts.
+    gone: Cell<bool>,
     /// The first-run welcome, over the whole window.
     welcome: gtk::Box,
     /// Tabs whose page is showing a translation.
@@ -479,11 +508,11 @@ impl Browser {
             asking: Cell::new(false),
             closed: RefCell::new(Vec::new()),
             dirty: Cell::new(false),
-            history: RefCell::new(store::load("history")),
+            history: HISTORY.with(Rc::clone),
             history_dirty: Cell::new(false),
-            bookmarks: RefCell::new(store::load("bookmarks")),
+            bookmarks: BOOKMARKS.with(Rc::clone),
             toasts,
-            curtain: RefCell::new(store::load("curtain")),
+            curtain: CURTAIN.with(Rc::clone),
             sheets: RefCell::new(HashMap::new()),
             downloads: Rc::new(RefCell::new(Vec::new())),
             menu_tab: Cell::new(0),
@@ -499,7 +528,8 @@ impl Browser {
             vault: RefCell::new(None),
             vault_used: Cell::new(Instant::now()),
             vault_busy: Cell::new(false),
-            permissions: RefCell::new(store::load("permissions")),
+            permissions: PERMISSIONS.with(Rc::clone),
+            gone: Cell::new(false),
             welcome,
             translated: RefCell::new(std::collections::HashSet::new()),
             fill_box,
@@ -546,6 +576,16 @@ impl Browser {
         } else if !self.restore() {
             self.new_tab("");
         }
+    }
+
+    /// An extra window: one blank tab, nothing restored (the session belongs to the oldest window).
+    pub fn start_blank(self: &Rc<Self>) {
+        self.new_tab("");
+    }
+
+    /// This is the oldest open window: the one whose tabs are the saved session.
+    fn is_owner(self: &Rc<Self>) -> bool {
+        windows().first().is_some_and(|b| Rc::ptr_eq(b, self))
     }
 
     /// A link from outside (another program, the command line): a tab for it.
@@ -653,18 +693,10 @@ impl Browser {
 
     /// Saved a moment after anything changes, and when the window closes.
     fn wire_window(self: &Rc<Self>) {
-        // What a site signed you in with is kept once a minute, so a crash or a
-        // kill costs at most a minute of it.
-        glib::timeout_add_seconds_local(60, || {
-            if settings::get().keep_sign_ins {
-                crate::web::keep_session_cookies();
-            }
-            glib::ControlFlow::Continue
-        });
         let this = Rc::downgrade(self);
         glib::timeout_add_seconds_local(2, move || match this.upgrade() {
-            Some(b) => {
-                if b.dirty.get() {
+            Some(b) if !b.gone.get() => {
+                if b.dirty.get() && b.is_owner() {
                     b.save_session();
                 }
                 b.vault_idle();
@@ -673,7 +705,7 @@ impl Browser {
                 }
                 glib::ControlFlow::Continue
             }
-            None => glib::ControlFlow::Break,
+            _ => glib::ControlFlow::Break,
         });
         let this = Rc::downgrade(self);
         self.window.connect_close_request(move |_| {
@@ -681,10 +713,28 @@ impl Browser {
                 crate::web::keep_session_cookies();
             }
             if let Some(b) = this.upgrade() {
-                b.save_session();
+                if b.is_owner() {
+                    b.save_session();
+                }
                 store::save("history", &*b.history.borrow());
+                b.gone.set(true);
+                // The next oldest window takes over the session, and writes it now.
+                if let Some(next) = windows().first() {
+                    next.save_session();
+                }
             }
             glib::Propagation::Proceed
+        });
+    }
+
+    /// Sign-ins that would end when the browser closes are kept once a minute, so a
+    /// crash or a kill costs at most a minute of them. Once for the process, not per window.
+    pub fn keep_sign_ins_forever() {
+        glib::timeout_add_seconds_local(60, || {
+            if settings::get().keep_sign_ins {
+                crate::web::keep_session_cookies();
+            }
+            glib::ControlFlow::Continue
         });
     }
 
@@ -705,6 +755,18 @@ impl Browser {
                     this.entry.set_position(-1);
                 }
                 "update" => this.dev_update(),
+                "report" => {
+                    // Dev: what windows exist, for a test to read.
+                    let all = windows();
+                    let line = format!("windows={} owner_tabs={}\n", all.len(), all.first().map_or(0, |b| b.tabs.borrow().len()));
+                    let _ = std::fs::write(&arg, line);
+                }
+                "newwin" => {
+                    if let Some(app) = this.window.application().and_downcast::<adw::Application>() {
+                        crate::open_window(&app).present();
+                    }
+                }
+                "closewin" => this.window.close(),
                 "find" => {
                     if let Some(v) = this.current_view() {
                         this.find.open(&v);
@@ -887,6 +949,11 @@ impl Browser {
 
         add("focus-address", &["<Ctrl>L"], Rc::new(|b| b.focus_address()));
         add("new-tab", &["<Ctrl>T"], Rc::new(|b| b.new_tab("")));
+        add("new-window", &["<Ctrl>N"], Rc::new(|b| {
+            if let Some(app) = b.window.application().and_downcast::<adw::Application>() {
+                crate::open_window(&app).present();
+            }
+        }));
         add("close-tab", &["<Ctrl>W"], Rc::new(|b| {
             if let Some(id) = b.current.get() {
                 b.close_tab(id);
@@ -2910,11 +2977,11 @@ impl Browser {
         let every = (base / 4).clamp(5, 60) as u32;
         let weak = Rc::downgrade(self);
         glib::timeout_add_seconds_local(every, move || match weak.upgrade() {
-            Some(b) => {
+            Some(b) if !b.gone.get() => {
                 b.sleep_idle();
                 glib::ControlFlow::Continue
             }
-            None => glib::ControlFlow::Break,
+            _ => glib::ControlFlow::Break,
         });
     }
 
