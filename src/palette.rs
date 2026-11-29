@@ -565,3 +565,11 @@ pub fn reload() {
         }
     });
 }
+
+/// The colour behind a page until it has painted its own: the window's ground, so
+/// a page that is still loading in a dark window doesn't flash white.
+pub fn page_ground(dark: bool) -> gtk::gdk::RGBA {
+    // The same ground the CSS uses: white, or a grey of 0.11.
+    let v = if dark { 0.11 } else { 1.0 };
+    gtk::gdk::RGBA::new(v, v, v, 1.0)
+}

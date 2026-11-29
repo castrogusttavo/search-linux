@@ -26,6 +26,7 @@ use crate::vault::Vault;
 use crate::settings::{self, Layout};
 use crate::{omnibox, palette::metrics, shield, store};
 
+mod dark;
 mod downloads;
 mod find;
 mod import_ui;
@@ -653,6 +654,7 @@ impl Browser {
 
     /// Saved a moment after anything changes, and when the window closes.
     fn wire_window(self: &Rc<Self>) {
+        dark::register(self);
         // What a site signed you in with is kept once a minute, so a crash or a
         // kill costs at most a minute of it.
         glib::timeout_add_seconds_local(60, || {
@@ -1037,6 +1039,7 @@ impl Browser {
         }));
         add("menu-unsplit", &[], Rc::new(|b| b.unlink(b.menu_tab.get())));
         add("menu-shield", &[], Rc::new(|b| b.toggle_shield_here(b.menu_tab.get())));
+        add("menu-dark", &[], Rc::new(|b| b.toggle_dark_here(b.menu_tab.get())));
         add("menu-awake", &[], Rc::new(|b| b.toggle_awake_here(b.menu_tab.get())));
         add("menu-pin", &[], Rc::new(|b| {
             let id = b.menu_tab.get();
@@ -1486,6 +1489,7 @@ impl Browser {
             tab.shielded = shielded && settings::get().shield;
         }
         self.hide_things_on(&content);
+        dark::attach(&content);
         content.register_script_message_handler("vault", Some(passwords::VAULT_WORLD));
         content.connect_script_message_received(Some("vault"), {
             let weak = Rc::downgrade(self);
@@ -1532,6 +1536,26 @@ impl Browser {
         let view = builder.build();
         view.set_hexpand(true);
         view.set_vexpand(true);
+        // Until the page paints, the window's own ground: no white flash in a dark window.
+        self.paint_view(&view);
+        // The back and forward buttons of a mouse. Claimed here so the page doesn't act on
+        // them too.
+        let buttons = gtk::GestureClick::builder().button(0).propagation_phase(gtk::PropagationPhase::Capture).build();
+        buttons.connect_pressed({
+            let view = view.clone();
+            move |gesture, _, _, _| match gesture.current_button() {
+                8 => {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    view.go_back();
+                }
+                9 => {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    view.go_forward();
+                }
+                _ => gesture.set_state(gtk::EventSequenceState::Denied),
+            }
+        });
+        view.add_controller(buttons);
         self.mount(id, &view);
 
         let weak: Weak<Self> = Rc::downgrade(self);
@@ -3043,6 +3067,9 @@ fn frugal_settings() -> webkit6::Settings {
             let s = webkit6::Settings::new();
             s.set_enable_page_cache(false);
             s.set_media_playback_requires_user_gesture(true);
+            // A horizontal swipe over a page goes back or forward; the page gets the
+            // gesture first and WebKit only takes what it didn't use.
+            s.set_enable_back_forward_navigation_gestures(settings::get().swipe_navigation);
             // Tests only: a page may open windows without a click.
             if std::env::var_os("SEARCH_ALLOW_POPUPS").is_some() {
                 s.set_javascript_can_open_windows_automatically(true);
@@ -3051,6 +3078,12 @@ fn frugal_settings() -> webkit6::Settings {
         };
     }
     SETTINGS.with(|s| s.clone())
+}
+
+/// The swipe switch in Settings: every page follows at once (they share one set of settings).
+pub(super) fn set_swipe_navigation(on: bool) {
+    settings::update(|s| s.swipe_navigation = on);
+    frugal_settings().set_enable_back_forward_navigation_gestures(on);
 }
 
 /// The menu entries about the site a tab is on: its ad blocker, and whether
@@ -3063,6 +3096,13 @@ fn model_site_section(site: &str) -> gio::Menu {
         section.append(
             Some(if paused { "Block ads on this site again" } else { "Don't block ads on this site" }),
             Some("win.menu-shield"),
+        );
+    }
+    if s.force_dark {
+        let exempt = s.dark_exempt.iter().any(|d| d == site);
+        section.append(
+            Some(if exempt { "Show this site dark" } else { "Keep this site's own colours" }),
+            Some("win.menu-dark"),
         );
     }
     let awake = s.awake.iter().any(|a| a == site);

@@ -131,6 +131,13 @@ pub struct Settings {
     pub translate_to: String,
     /// The server the person agreed to send page text to.
     pub translate_consent: String,
+    /// A horizontal two-finger swipe over a page goes back or forward.
+    pub swipe_navigation: bool,
+    /// Pages are shown dark even when they have no dark style of their own
+    /// (by inverting them, leaving pictures and video as they are).
+    pub force_dark: bool,
+    /// Sites that keep their own colours while `force_dark` is on.
+    pub dark_exempt: Vec<String>,
     /// Look for a newer version now and then, and say so when there is one.
     pub check_updates: bool,
     /// The welcome has been seen (or skipped).
@@ -156,6 +163,9 @@ impl Default for Settings {
             translate_url: String::new(),
             translate_to: String::new(),
             translate_consent: String::new(),
+            swipe_navigation: true,
+            force_dark: false,
+            dark_exempt: Vec::new(),
             check_updates: true,
             onboarded: false,
             last_version: String::new(),
@@ -204,6 +214,14 @@ mod tests {
         assert_eq!(s.look, Look::System);
         assert_eq!(s.sleep, SleepPace::Normal);
         assert!(s.shield);
+        assert!(s.swipe_navigation, "swiping navigates unless turned off");
+        assert!(!s.force_dark && s.dark_exempt.is_empty(), "pages keep their colours unless asked");
+    }
+
+    #[test]
+    fn an_old_file_without_the_new_choices_still_loads() {
+        let s: Settings = serde_json::from_str(r#"{"shield":false}"#).unwrap();
+        assert!(s.swipe_navigation && !s.force_dark);
     }
 
     #[test]
@@ -295,6 +313,9 @@ mod tests {
             translate_to: "pt".into(),
             translate_consent: String::new(),
             onboarded: true,
+            swipe_navigation: false,
+            force_dark: true,
+            dark_exempt: vec!["c.com".into()],
             check_updates: false,
             last_version: "0.0.5".into(),
         };

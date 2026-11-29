@@ -345,7 +345,18 @@ impl Browser {
                 apply_look(look);
             },
         );
-        page("Appearance", vec![w(group(vec![row("Look", "Light, dark, or whatever the system is doing.", Some(&look))]))])
+        let force_dark = switch(settings::get().force_dark, dark::set_force_dark);
+        page(
+            "Appearance",
+            vec![
+                w(group(vec![row("Look", "Light, dark, or whatever the system is doing.", Some(&look))])),
+                w(group(vec![row(
+                    "Force dark on pages",
+                    "Shows light pages dark, by inverting them. Pictures and video keep their colours, and a page that is already dark is left alone. A site can opt out from its tab's menu.",
+                    Some(&force_dark),
+                )])),
+            ],
+        )
     }
 
     fn page_themes(self: &Rc<Self>) -> gtk::ScrolledWindow {
@@ -501,7 +512,14 @@ impl Browser {
         page(
             "Browsing",
             vec![
-                w(group(vec![row("Search engine", "What a search from the field goes to.", Some(&w(engine)))])),
+                w(group(vec![
+                    row("Search engine", "What a search from the field goes to.", Some(&w(engine))),
+                    row(
+                        "Swipe to go back and forward",
+                        "A two-finger swipe left or right over a page. The page gets it first, so maps and carousels still scroll sideways.",
+                        Some(&switch(settings::get().swipe_navigation, set_swipe_navigation)),
+                    ),
+                ])),
                 w(heading("Translation")),
                 w(group(vec![
                     row("Server", "A LibreTranslate-compatible server. Until one is set, nothing is ever sent.", Some(&w(server))),
