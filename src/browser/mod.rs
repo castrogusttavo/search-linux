@@ -1552,7 +1552,9 @@ impl Browser {
                     gesture.set_state(gtk::EventSequenceState::Claimed);
                     view.go_forward();
                 }
-                _ => gesture.set_state(gtk::EventSequenceState::Denied),
+                _ => {
+                    gesture.set_state(gtk::EventSequenceState::Denied);
+                }
             }
         });
         view.add_controller(buttons);
