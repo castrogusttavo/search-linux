@@ -3136,6 +3136,9 @@ fn frugal_settings() -> webkit6::Settings {
             let s = webkit6::Settings::new();
             s.set_enable_page_cache(false);
             s.set_media_playback_requires_user_gesture(true);
+            // Protected video (Netflix and the like). Only the switch: the decryption module
+            // (Widevine) must come from the system, and this build doesn't ship one.
+            s.set_enable_encrypted_media(true);
             // A horizontal swipe over a page goes back or forward; the page gets the
             // gesture first and WebKit only takes what it didn't use.
             s.set_enable_back_forward_navigation_gestures(settings::get().swipe_navigation);
