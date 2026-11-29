@@ -25,12 +25,6 @@ use adw::prelude::*;
 
 const APP_ID: &str = "app.searchlinux.Search";
 
-thread_local! {
-    /// The one browser. A second `search`, or a link from another app, reaches
-    /// this process (the application is single-instance) and finds it here.
-    static BROWSER: std::cell::RefCell<Option<Rc<browser::Browser>>> = const { std::cell::RefCell::new(None) };
-}
-
 fn main() -> gtk::glib::ExitCode {
     let app = adw::Application::builder()
         .application_id(APP_ID)
@@ -39,15 +33,19 @@ fn main() -> gtk::glib::ExitCode {
         .build();
 
     app.connect_startup(|_| {
+        browser::Browser::keep_sign_ins_forever();
         limit_web_memory();
         shield::shared().compile();
         palette::install();
     });
+    // Every plain launch (SUPER+B, a second `search`) is a new window; the first one
+    // restores the session.
     app.connect_activate(|app| {
-        launch(app).present();
+        open_window(app).present();
     });
+    // Links go to the window in use, as a tab.
     app.connect_open(|app, files, _| {
-        let browser = launch(app);
+        let browser = browser::active().unwrap_or_else(|| open_window(app));
         for file in files {
             browser.open_url(&file.uri());
         }
@@ -57,15 +55,18 @@ fn main() -> gtk::glib::ExitCode {
     app.run()
 }
 
-/// The browser, made the first time it is asked for.
-fn launch(app: &adw::Application) -> Rc<browser::Browser> {
-    if let Some(existing) = BROWSER.with(|b| b.borrow().clone()) {
-        return existing;
-    }
+/// A new browser window. The first one restores last session, greets and runs the
+/// development hooks; the others start with one blank tab.
+pub(crate) fn open_window(app: &adw::Application) -> Rc<browser::Browser> {
+    let first = browser::windows().is_empty();
     let browser = browser::Browser::build(app);
-    BROWSER.with(|b| *b.borrow_mut() = Some(browser.clone()));
+    browser::register(&browser);
     browser.present();
     browser.watch_for_sleep();
+    if !first {
+        browser.start_blank();
+        return browser;
+    }
     browser.watch_for_updates();
 
     // Dev hooks: open pages, and render the window to a PNG and quit.
