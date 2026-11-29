@@ -2,6 +2,8 @@
 
 ## 0.0.9
 
+Several windows, dark pages, swipe to go back, and less CPU.
+
 **Added**
 - **Several windows at once:** `Ctrl+N`, or launching Search again (a launcher, `SUPER+B`),
   opens a new window with a blank tab instead of only raising the existing one. Links from
@@ -9,6 +11,23 @@
   permissions are shared by all windows. The app quits when the last window closes.
   Limit: only the oldest open window's tabs are saved as the session, so on the next start
   one window comes back, not all of them.
+- **Swipe to go back and forward:** a horizontal two-finger swipe over a page goes back or
+  forward (Settings → Browsing turns it off). The back and forward buttons of a mouse work too.
+- **Force dark on pages:** Settings → Appearance. Pages with no dark style of their own are
+  shown dark (inverted, with pictures and video left alone); a page that is already dark is
+  left as it is, and a site can be exempted from its menu.
+- **Hot tabs sleep sooner:** a tab out of sight whose page keeps burning CPU (a worker, a
+  WebGL loop) is put to sleep long before the usual half hour. Tabs playing media, kept
+  awake, or in view are never touched.
+- `scripts/measure.py`: sums real memory and CPU per process, helpers included, for
+  before/after comparisons.
+
+**Better**
+- A page loading in a dark window no longer flashes light: the page background follows the
+  theme, and changes with it.
+- The memory a busy page may hold now follows the computer's RAM (a quarter of it, between
+  768 MB and 4 GB per page) instead of a fixed 768 MB, which made heavy pages such as design
+  tools stall while the browser trimmed them in a loop.
 
 ## 0.0.8
 
